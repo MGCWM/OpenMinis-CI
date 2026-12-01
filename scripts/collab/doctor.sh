@@ -4,6 +4,7 @@ set -u
 cd "$(dirname "$0")/../.." || exit 1
 FAIL=0; WARN=0
 ok(){ printf '  \033[32mOK\033[0m   %s\n' "$1"; }
+info(){ printf '  \033[36m··\033[0m   %s\n' "$1"; }
 warn(){ printf '  \033[33mWARN\033[0m %s\n' "$1"; WARN=$((WARN+1)); }
 bad(){ printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL+1)); }
 
@@ -20,7 +21,7 @@ OURL=$(git remote get-url origin 2>/dev/null || echo "")
 case "$OURL" in
   *OpenMinis-CI*) : ;;
   "") : ;;
-  *) warn "origin=$OURL（不是推送目标，别用它 push）" ;;
+  *) info "origin=$OURL（另一个仓库；pre-push 已硬拦，别用它 push）" ;;
 esac
 BR=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 [ "$BR" = "tall2" ] && ok "分支 tall2" || bad "当前分支是 $BR，应为 tall2"
