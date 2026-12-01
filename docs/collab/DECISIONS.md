@@ -90,3 +90,17 @@ upstream Android 侧 147k 行 vs tall2 独有 8.9k 行（65 commits）→ 移植
 | `GoogleAuthRouter` 域名清单硬编码 | 待改 | 加站点要重打包，可改配置项 |
 | 桌面 profile 进 Google 域仍切移动 UA | 保留 | 桌面 UA 说 X11 而 hints 是 Android，矛盾无法消除 |
 | 401/407 之外的认证失败静默 | 保留 | 目前只处理代理认证 |
+
+---
+
+## D8. GoogleAuthRouter 双谓词 + 双清单（fix35/fix34 定版）
+
+（2026-12，fix35 拆分 + fix34 配置项）
+
+- 谓词拆分：`isGoogleAuthFlow(url)`（agent 路径：借入口代理、留在 WebView 内）与 `shouldHandOffToChrome(url)`（用户浏览路径：跳 Chrome Custom Tab）。旧名 `shouldRouteExternally` / `hostIsGoogleAuth` 已删除，禁止再引入单一谓词驱动两种行为（TRAPS #12）。
+- 两份自定义清单分开存储，**key 名是磁盘契约，不许改名**：
+  - PREFS 文件 `minis_network`（与 NetworkSettingsStore 同文件，MODE_PRIVATE）
+  - `google_auth.proxy_borrow_extra_hosts`：agent 借代理清单的额外域名（原始自由文本）
+  - `google_auth.chrome_handoff_extra_hosts`：用户浏览跳 Chrome 清单的额外域名（原始自由文本）
+- 生效清单 = 内置默认 11 个 ∪ 自定义（只能追加不能删默认）；归一化与护栏（必须含点、只收 ASCII）以 `GoogleAuthHosts` 为准，探针 p34 46 条断言是其规格。
+- UI 在 设置 > 网络 > 路由页「Google 登录域名」区：两个输入框分开、各自标注影响路径；默认清单只读展示；「恢复默认」= 清空两个自定义 key。

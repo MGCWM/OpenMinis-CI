@@ -113,4 +113,15 @@
     <string name="network_badge_unavailable">Unavailable</string>
     <string name="network_badge_awaiting_approval">Awaiting Approval</string>
     <string name="network_badge_available">Available</string>
+    <string name="network_google_auth_title">Google Sign-in Domains</string>
+    <string name="network_google_auth_footer">The built-in domains always apply to both lists below and cannot be removed. Extra domains only affect the one list you add them to. Separate entries with commas or new lines; subdomains match automatically.</string>
+    <string name="network_google_auth_proxy_borrow">Extra domains: borrow proxy (agent)</string>
+    <string name="network_google_auth_proxy_borrow_help">When the in-app agent browser opens these domains, it borrows the local entry proxy, the same TLS bypass used for Google sign-in. Add a site only if it is unreachable directly (TLS reset) the way Google is. This does NOT open the site in Chrome.</string>
+    <string name="network_google_auth_chrome_handoff">Extra domains: open in Chrome (you)</string>
+    <string name="network_google_auth_chrome_handoff_help">When YOU tap a link to these domains in the in-app browser, it opens in Chrome instead. Add a site only if it can never sign in inside a WebView. This does NOT change how the agent browser reaches the site.</string>
+    <string name="network_google_auth_defaults">Built-in domains</string>
+    <string name="network_google_auth_defaults_help">Always active for both lists. Read-only.</string>
+    <string name="network_google_auth_count">%1$d domains</string>
+    <string name="network_google_auth_count_none">None</string>
+    <string name="network_google_auth_restore">Restore defaults</string>
 </resources>

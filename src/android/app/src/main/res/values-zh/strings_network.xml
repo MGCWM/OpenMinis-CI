@@ -109,4 +109,15 @@
     <string name="network_badge_unavailable">不可用</string>
     <string name="network_badge_awaiting_approval">等待批准</string>
     <string name="network_badge_available">可用</string>
+    <string name="network_google_auth_title">Google 登录域名</string>
+    <string name="network_google_auth_footer">内置域名对下面两份清单始终生效，且不能删除。你添加的额外域名只影响你填的那一份清单。条目用逗号或换行分隔，子域名会自动匹配。</string>
+    <string name="network_google_auth_proxy_borrow">额外域名：借用代理（agent 浏览）</string>
+    <string name="network_google_auth_proxy_borrow_help">agent 内置浏览器打开这些域名时，会借用本地入口代理，也就是 Google 登录用的那条 TLS 绕行通道。只有当某个站点和 Google 一样直连被掐（TLS 重置）时才加它。这里添加不会把站点弹到 Chrome 打开。</string>
+    <string name="network_google_auth_chrome_handoff">额外域名：交给 Chrome 打开（你手动浏览）</string>
+    <string name="network_google_auth_chrome_handoff_help">你在内置浏览器里点开这些域名时，会改为用 Chrome 打开。只有当某个站点在 WebView 里永远登录不了时才加它。这里添加不会改变 agent 浏览器访问该站点的方式。</string>
+    <string name="network_google_auth_defaults">内置默认清单</string>
+    <string name="network_google_auth_defaults_help">对两份清单始终生效，只读。</string>
+    <string name="network_google_auth_count">%1$d 个域名</string>
+    <string name="network_google_auth_count_none">未设置</string>
+    <string name="network_google_auth_restore">恢复默认</string>
 </resources>

@@ -60,6 +60,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.openminis.app.R
 import com.openminis.app.auth.OAuthTabLauncher
+import com.openminis.app.browser.GoogleAuthHosts
+import com.openminis.app.browser.GoogleAuthRouter
 import com.openminis.app.network.NetworkDiagnostics
 import com.openminis.app.network.NetworkAlertCenter
 import com.openminis.app.network.NetworkAlertEvent
@@ -115,6 +117,10 @@ fun NetworkSettingsScreen(
     var showDevices by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
     var addingProviderRoutes by remember { mutableStateOf(false) }
+    // [fix34] Google-auth domain lists (two separate lists, fix35).
+    var editingAuthList by remember { mutableStateOf<AuthListKind?>(null) }
+    var showDefaultAuthHosts by remember { mutableStateOf(false) }
+    var authListsVersion by remember { mutableStateOf(0) }
 
     // [FIX-261025-10] Poll only while the screen is started. Tied to the
     // composable alone, a Network page left open when the user went to
@@ -410,6 +416,51 @@ fun NetworkSettingsScreen(
             }
         }
 
+        // [fix34] Google-auth domain lists. Two SEPARATE lists (fix35):
+        // one borrows the entry proxy for the agent browser, the other
+        // hands user-tapped links to Chrome. Built-in defaults always
+        // apply to both and are shown read-only.
+        if (page == NetworkPage.ROUTING) {
+            val proxyBorrowRaw = remember(authListsVersion) { GoogleAuthRouter.proxyBorrowExtra(context) }
+            val chromeHandoffRaw = remember(authListsVersion) { GoogleAuthRouter.chromeHandoffExtra(context) }
+            val proxyBorrowCount = GoogleAuthHosts.parseCustom(proxyBorrowRaw).size
+            val chromeHandoffCount = GoogleAuthHosts.parseCustom(chromeHandoffRaw).size
+            SettingsSection(
+                header = stringResource(R.string.network_google_auth_title),
+                footer = stringResource(R.string.network_google_auth_footer),
+            ) {
+                SettingsValueRow(
+                    title = stringResource(R.string.network_google_auth_proxy_borrow),
+                    value = if (proxyBorrowCount == 0) stringResource(R.string.network_google_auth_count_none)
+                        else stringResource(R.string.network_google_auth_count, proxyBorrowCount),
+                    onClick = { editingAuthList = AuthListKind.PROXY_BORROW },
+                )
+                SettingsValueRow(
+                    title = stringResource(R.string.network_google_auth_chrome_handoff),
+                    value = if (chromeHandoffCount == 0) stringResource(R.string.network_google_auth_count_none)
+                        else stringResource(R.string.network_google_auth_count, chromeHandoffCount),
+                    onClick = { editingAuthList = AuthListKind.CHROME_HANDOFF },
+                )
+                SettingsValueRow(
+                    title = stringResource(R.string.network_google_auth_defaults),
+                    value = stringResource(R.string.network_google_auth_count, GoogleAuthHosts.DEFAULT_HOSTS.size),
+                    onClick = { showDefaultAuthHosts = true },
+                )
+                SettingsRow(
+                    title = stringResource(R.string.network_google_auth_restore),
+                    icon = Icons.Outlined.Restore,
+                    iconColor = MaterialTheme.colorScheme.error,
+                    titleColor = MaterialTheme.colorScheme.error,
+                    onClick = if (proxyBorrowRaw.isBlank() && chromeHandoffRaw.isBlank()) null else ({
+                        GoogleAuthRouter.clearExtras(context)
+                        authListsVersion++
+                    }),
+                    showChevron = false,
+                    showDivider = false,
+                )
+            }
+        }
+
         if (page == NetworkPage.ROUTING) DiagnosticsSection()
 
         if (page == NetworkPage.ROUTING) SettingsSection(footer = stringResource(R.string.network_restore_direct_footer) + "\n\n" + stringResource(R.string.network_entry_note)) {
@@ -473,6 +524,44 @@ fun NetworkSettingsScreen(
     }
 
     if (showAuthKey) AuthKeyDialog(onDismiss = { showAuthKey = false })
+
+    editingAuthList?.let { kind ->
+        GoogleAuthListEditorDialog(
+            kind = kind,
+            initialRaw = when (kind) {
+                AuthListKind.PROXY_BORROW -> GoogleAuthRouter.proxyBorrowExtra(context)
+                AuthListKind.CHROME_HANDOFF -> GoogleAuthRouter.chromeHandoffExtra(context)
+            },
+            onSave = { raw ->
+                when (kind) {
+                    AuthListKind.PROXY_BORROW -> GoogleAuthRouter.setProxyBorrowExtra(context, raw)
+                    AuthListKind.CHROME_HANDOFF -> GoogleAuthRouter.setChromeHandoffExtra(context, raw)
+                }
+                authListsVersion++
+                editingAuthList = null
+            },
+            onDismiss = { editingAuthList = null },
+        )
+    }
+
+    if (showDefaultAuthHosts) {
+        AlertDialog(
+            onDismissRequest = { showDefaultAuthHosts = false },
+            title = { Text(stringResource(R.string.network_google_auth_defaults)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.network_google_auth_defaults_help), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    for (h in GoogleAuthHosts.DEFAULT_HOSTS) {
+                        Text(h, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                    }
+                }
+            },
+            confirmButton = {
+                MinisTextButton(onClick = { showDefaultAuthHosts = false }) { Text("OK") }
+            },
+        )
+    }
 
     if (showHostname) {
         var draft by remember { mutableStateOf(settings.hostname) }
@@ -1020,4 +1109,54 @@ private fun openSignInPage(context: android.content.Context, url: String): Boole
     } catch (_: android.content.ActivityNotFoundException) {
         false
     }
+}
+
+/** [fix34] Which of the two Google-auth lists is being edited (fix35 split). */
+private enum class AuthListKind { PROXY_BORROW, CHROME_HANDOFF }
+
+/**
+ * [fix34] Free-text editor for one Google-auth custom list. The text is
+ * stored as typed; [GoogleAuthHosts.parseCustom] normalizes it at match
+ * time, and the preview line shows exactly what will take effect.
+ */
+@Composable
+private fun GoogleAuthListEditorDialog(
+    kind: AuthListKind,
+    initialRaw: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var draft by remember(kind, initialRaw) { mutableStateOf(initialRaw) }
+    val parsed = GoogleAuthHosts.parseCustom(draft)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(stringResource(when (kind) {
+                AuthListKind.PROXY_BORROW -> R.string.network_google_auth_proxy_borrow
+                AuthListKind.CHROME_HANDOFF -> R.string.network_google_auth_chrome_handoff
+            }))
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(when (kind) {
+                    AuthListKind.PROXY_BORROW -> R.string.network_google_auth_proxy_borrow_help
+                    AuthListKind.CHROME_HANDOFF -> R.string.network_google_auth_chrome_handoff_help
+                }), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                DialogTextField(value = draft, onValueChange = { draft = it }, singleLine = false,
+                    placeholder = "sso.example.com, login.example.org")
+                Text(
+                    if (parsed.isEmpty()) stringResource(R.string.network_google_auth_count_none)
+                    else parsed.joinToString(", "),
+                    style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            MinisTextButton(onClick = { onSave(draft) }) { Text(stringResource(R.string.network_save)) }
+        },
+        dismissButton = {
+            MinisTextButton(onClick = onDismiss) { Text(stringResource(R.string.network_cancel)) }
+        },
+    )
 }
