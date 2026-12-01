@@ -1,6 +1,6 @@
 {
   "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
-  "updated_at": "2026-12-01T16:30:32+08:00",
+  "updated_at": "2026-12-01T18:23:23+08:00",
   "updated_by": "minis-b",
   "branch": "tall2",
   "head_commit": "6719d66",
@@ -10,13 +10,13 @@
     "versionName": "1.15-ubuntu"
   },
   "latest_artifact": {
-    "file": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix36_ci.apk",
-    "md5": "405f1671da3c98764954750e7471cb7e",
-    "size": 85406129,
-    "ci_run": 46604643006,
+    "file": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix37_ci.apk",
+    "md5": "040a1223cfc534eff15c1b1a51cde229",
+    "size": 85406237,
+    "ci_run": 46613656306,
     "ci_conclusion": "success",
     "signature_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
-    "verified_on_device": true
+    "verified_on_device": false
   },
   "verification_baseline": {
     "cert_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
