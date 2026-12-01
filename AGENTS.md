@@ -24,7 +24,7 @@ sh scripts/collab/sync.sh          # 拉取 + 打印当前状态（谁在做、�
 
 ## 1. 三条铁律（违反会导致事故）
 
-### 铁律 1：推送目标是 `ci`，不是 `origin`
+### 铁律 1：推送目标是 `ci`，不是 `origin`（且必须写全 `git push ci tall2`——本分支没配 upstream 追踪，裸 `git push` 会失败）
 
 ```
 ci        https://github.com/MGCWM/OpenMinis-CI.git   ← 我们的分支，CI 在这跑
@@ -72,9 +72,12 @@ sh scripts/collab/log.sh "fix34 完成" "改了什么：...
 验证：...
 下一步：..."
 
-# 5) 更新仪表盘
-sh scripts/collab/state.sh head
-sh scripts/collab/state.sh artifact <apk路径> <ci_run_id> <md5>
+# 5) 更新仪表盘（一条命令，flag 形式）
+sh scripts/collab/state.sh set \
+  --commit "$(git rev-parse --short HEAD)" \
+  --artifact <apk路径> --ci <run_id> --md5 <md5> \
+  --cert 5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5 \
+  --verified true
 
 # 6) 提交 + 推送 + 释放
 git add -A && git commit && git push ci tall2
@@ -104,7 +107,7 @@ git push ci tall2                      # 触发 CI
 # 下载 artifact
 sh scripts/collab/verify-apk.sh <apk> '<dex符号>'   # md5+证书+符号三验
 cp <apk> /var/minis/attachments/MinisUbuntu_1.15-ubuntu-<tag>_ci.apk
-sh scripts/collab/state.sh artifact <apk> <run_id> <md5>
+sh scripts/collab/state.sh set --artifact <apk> --ci <run_id> --md5 <md5>
 ```
 
 **没通过 verify 的包不许归档。**

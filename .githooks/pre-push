@@ -1,0 +1,41 @@
+#!/bin/sh
+# .githooks/pre-push — 挡掉推错远端 / 强推 / 推错分支
+# 启用: git config core.hooksPath .githooks
+set -u
+
+REMOTE="$1"
+URL="${2:-}"
+
+# 允许的推送目标：远程名 ci，或 URL 里含 OpenMinis-CI
+case "$REMOTE" in
+  ci) : ;;
+  *)
+    case "$URL" in
+      *OpenMinis-CI*) : ;;
+      *)
+        echo "" >&2
+        echo "✗ 拒绝推送到 '$REMOTE' ($URL)" >&2
+        echo "  本仓库唯一推送目标是 ci = MGCWM/OpenMinis-CI" >&2
+        echo "  origin 指向 MGCWM/OpenMinis（另一个仓库，落后 50+ 提交）" >&2
+        echo "  upstream 是官方仓库（只读）" >&2
+        echo "" >&2
+        echo "  正确命令: git push ci tall2" >&2
+        echo "  确实要推这里: git push --no-verify $REMOTE <branch>" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+
+# 读 stdin 的 ref 行，拒绝非 tall2 分支（可选，防止误推）
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/tall2|refs/heads/main|refs/heads/master) : ;;
+    refs/tags/*) : ;;
+    *)
+      echo "⚠ 注意：正在推送 $remote_ref （常规只推 tall2）" >&2
+      ;;
+  esac
+done
+
+exit 0

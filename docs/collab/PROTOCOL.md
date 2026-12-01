@@ -1,12 +1,12 @@
 # 多 AI 协作协议（OpenMinis-CI / tall2）
 
-两个（或多个）AI 共管本仓库时的唯一权威约定。**任何 AI 开工前必须先读这一页**，读完再读 `LOG.md` 的最后 5 条和 `state/current.json`。
+两个（或多个）AI 共管本仓库时的唯一权威约定。**任何 AI 开工前必须先读这一页**，读完再读 `LOG.md` 的最后 5 条和 `docs/collab/state.json`。
 
 ---
 
 ## 0. 一句话原则
 
-> **git 是共享内存，`docs/collab/` 是共享笔记，`state/current.json` 是共享仪表盘。**
+> **git 是共享内存，`docs/collab/` 是共享笔记，`docs/collab/state.json` 是共享仪表盘。**
 > 没有写进这三处的东西，等于没发生过。
 
 ---
@@ -15,7 +15,7 @@
 
 ```sh
 # 1) 拉最新，永远 rebase 不 merge（保持线性、避免互相踩）
-git fetch origin && git rebase origin/tall2
+git fetch ci && git rebase ci/tall2
 
 # 2) 读三件套
 cat docs/collab/state.json          # 现在到哪了（最新 commit / 产物 md5 / CI run / 已知问题）
@@ -103,7 +103,7 @@ EOF
 scripts/collab/claim.sh release browser
 
 # 5) push（rebase 后再推，冲突自己解，不要 force push 别人的提交）
-git push origin tall2
+git push ci tall2
 ```
 
 ---
@@ -122,10 +122,10 @@ git push origin tall2
 
 ```
 SHA-256: 5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5
-DER 字节数: 1387
+DER 字节数: 1383
 ```
 
-> 历史坑：曾两次手写 v2 块解析算出不同的假指纹（`67740d38...` 1387 字节），并据此误判签名变更。
+> 历史坑：曾两次手写 v2 块解析算出假指纹（`67740d38...` 1387 字节），并据此误判签名变更。**别照抄 1387，那是错的**。
 > **正确做法**：用 `scripts/collab/verify-apk.sh`（内部调 `verify_apk_cert.py`，用 openssl 验证 DER 后才认）。别自己手写 ASN.1 层级解析。
 
 出包脚本：
@@ -149,7 +149,7 @@ scripts/collab/verify-apk.sh <apk路径>    # 校验 md5 + 证书 + 可选 dex �
 
 只能靠 git 交换。所以 `docs/collab/` 里的东西必须**全部提交进仓库**，不许放本地。同步节奏：
 
-- 开工前 `git fetch && git rebase origin/tall2`（必做）
+- 开工前 `git fetch && git rebase ci/tall2`（必做）
 - 每次 push 后立刻 `git fetch` 确认另一半有没有新提交
 - 冲突处理：**先看 `LOG.md` 判断谁的改动更新**，新的保留，旧的用 `git rebase -i` 放到前面
 
@@ -159,7 +159,7 @@ scripts/collab/verify-apk.sh <apk路径>    # 校验 md5 + 证书 + 可选 dex �
 
 | 情况 | 做法 |
 |---|---|
-| push 被拒 | `git fetch && git rebase origin/tall2`，解冲突后重推。**禁 force push** |
+| push 被拒 | `git fetch && git rebase ci/tall2`，解冲突后重推。**禁 force push** |
 | 锁被抢 | 看 LOG 里对方在干什么。对方明显跑偏才 `claim.sh steal`，并在 LOG 写明理由 |
 | 改到一半要停 | **必须** `claim.sh release` + LOG 写「未完成，卡在哪」，否则另一半会一直等 |
 | 发现对方引入 bug | 不直接 revert。先 LOG 记录，再 `claim.sh acquire <area>`，修完在 LOG 引用对方的条目 |

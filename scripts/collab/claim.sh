@@ -28,7 +28,14 @@ detect_remote() {
   echo origin
 }
 
-AGENT_ID="${AGENT_ID:-$(hostname 2>/dev/null || echo unknown-agent)}"
+AGENT_ID="${AGENT_ID:-$(git config --get collab.agent 2>/dev/null || echo "")}"
+if [ -z "$AGENT_ID" ]; then
+  echo "!! 未设置身份，拒绝执行。" >&2
+  echo "   同机两个 AI 靠 hostname 会撞名，所以必须显式声明：" >&2
+  echo "     一次性: git config collab.agent minis-b" >&2
+  echo "     本次:   AGENT_ID=minis-b sh scripts/collab/claim.sh ..." >&2
+  exit 2
+fi
 AGENT_SESSION="${AGENT_SESSION:-$(printf '%s' "${PPID:-0}")}"
 TTL="${CLAIM_TTL:-90}"
 LOCK_DIR="docs/collab/locks"
@@ -39,6 +46,23 @@ now_iso() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 now_epoch() { date -u +%s; }
 
 mkdir -p "$LOCK_DIR"
+
+
+# --- area 白名单（与 docs/collab/CLAIMS.md 一致）---
+is_valid_area() {
+  case "$1" in
+    browser|network|chat|ui|go|build|docs) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+guard_area() {
+  if ! is_valid_area "$1"; then
+    echo "!! 未知区域 '$1'" >&2
+    echo "   合法值: browser network chat ui go build docs" >&2
+    echo "   要新增区域请先改 docs/collab/CLAIMS.md 与 claim.sh 的 is_valid_area" >&2
+    exit 2
+  fi
+}
 
 area_file() { printf '%s/%s.json' "$LOCK_DIR" "$1"; }
 
@@ -71,6 +95,7 @@ PY
 cmd_acquire() {
   AREA="${1:-}"; NOTE="${2:-}"
   [ -z "$AREA" ] && { echo "用法: claim.sh acquire <area> [note]"; exit 1; }
+  guard_area "$AREA"
   F=$(area_file "$AREA")
 
   if [ -f "$F" ]; then
@@ -141,6 +166,7 @@ Verified: 锁文件已删除" >/dev/null 2>&1
 }
 
 cmd_steal() {
+  guard_area "${1:-}"
   AREA="${1:-}"; REASON="${2:-未说明}"
   [ -z "$AREA" ] && { echo "用法: claim.sh steal <area> \"理由\""; exit 1; }
   F=$(area_file "$AREA")
