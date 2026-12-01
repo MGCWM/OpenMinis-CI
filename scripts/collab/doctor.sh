@@ -30,6 +30,13 @@ echo "== 2. AI 身份 =="
 A=$(git config --get collab.agent 2>/dev/null || echo "")
 [ -n "$A" ] && ok "collab.agent=$A" || warn "collab.agent 未设 —— claim 会被拒绝（git config collab.agent minis-b）"
 
+UN=$(git config user.name 2>/dev/null || echo "")
+case "$UN" in
+  Minis-A|Minis-B) ok "user.name=$UN（可区分）" ;;
+  "") bad "user.name 未设 —— git log 看不出谁提交的" ;;
+  *) warn "user.name=$UN —— 同一账号下两个 AI 会都用这个名字，git log 分不清。设成 Minis-A / Minis-B" ;;
+esac
+
 echo "== 3. 钩子 =="
 H=$(git config --get core.hooksPath 2>/dev/null || echo "")
 [ "$H" = ".githooks" ] && ok "core.hooksPath=.githooks" || warn "钩子未启用（git config core.hooksPath .githooks）"

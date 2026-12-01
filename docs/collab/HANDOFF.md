@@ -33,6 +33,8 @@ git clone -b tall2 /path/to/tall2-handoff.bundle tall2
 ```sh
 cd tall2
 git config collab.agent minis-b      # ← 你的身份，必须与另一个 AI 不同
+git config user.name "Minis-B"       # ← 两个 AI 用同一个 GitHub 账号时，
+git config user.email "minis-b@openminis.local"   #   不改这里 git log 分不清谁干的
 git config collab.remote ci
 git config core.hooksPath .githooks
 sh scripts/collab/doctor.sh          # 有 FAIL 就先修，别往下走

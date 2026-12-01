@@ -16,6 +16,8 @@ sh scripts/collab/sync.sh          # 拉取 + 打印当前状态（谁在做、�
 
 ```sh
 git config collab.agent minis-b    # 你的身份，必须与另一个 AI 不同
+git config user.name "Minis-B"     # 同账号协作必设，否则 git log 分不清作者
+git config user.email "minis-b@openminis.local"
 ```
 
 然后读：
