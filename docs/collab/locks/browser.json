@@ -1,0 +1,10 @@
+{
+  "area": "browser",
+  "agent": "minis-b",
+  "session": "4368",
+  "since": "2026-12-01T05:01:49Z",
+  "expires_epoch": 1796106709,
+  "ttl_minutes": 90,
+  "note": "fix34 GoogleAuthRouter 域名清单改配置项 (K2/D7)",
+  "host": "htch-runtime"
+}
