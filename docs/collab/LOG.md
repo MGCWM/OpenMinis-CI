@@ -64,4 +64,16 @@
 **怎么验证**：`scripts/collab/sync.sh` 跑通；`claim.sh acquire/release` 双端并发测试。
 **下一步**：第二个 AI 接入时，让它先读 `PROTOCOL.md` 并跑一次 `sync.sh` 自检。
 
+---
+
+## 2026-12-01 12:59 · minis-b 接管登记
+
+接管：minis-b 已按 HANDOFF 接手（云端沙箱，非 Minis 本机环境）。代码克隆于 ~/workspace/projects/openminis/tall2，分支 tall2，sync 后 HEAD=52895ab（含 minis-a 的作者区分提交）。
+身份：collab.agent=minis-b（本沙箱 git 封装会剥离 collab.* 与 core.hooksPath 持久化，故每次运行脚本时用 AGENT_ID/COLLAB_REMOTE 环境变量注入）；user.name=Minis-B / user.email=minis-b@openminis.local 已持久化，提交作者可区分。
+验证：doctor.sh 0 FAIL；WARN 仅环境差异（本沙箱强制 hooksPath=/dev/null、kotlinc 不在 /opt/kotlinc、无 /var/minis/attachments、state.json head_commit 落后于 HEAD）。sync.sh 已 fetch+rebase 到 ci/tall2 最新。已读 AGENTS/TRAPS/DECISIONS/PROTOCOL/state.json。
+下一步：待负责人指派区域/任务；候选 next_up 第 1 项 GoogleAuthRouter 域名清单改配置项（K2/D7，预计 browser 区域）。
+未验证：未做任何代码改动，未出包。
+
+_记录者: minis-b · 会话 3416_
+
 <!-- 新条目追加在这里之上 -->
