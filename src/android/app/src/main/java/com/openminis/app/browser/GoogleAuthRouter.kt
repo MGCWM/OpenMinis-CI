@@ -90,25 +90,39 @@ object GoogleAuthRouter {
     }
 
     /**
-     * Launch [url] in a Chrome Custom Tab. Falls back to a plain
-     * ACTION_VIEW Intent if Custom Tabs is unavailable on the device
-     * (e.g. no Chrome / WebView-only ROM).
+     * Launch [url] in a Custom Tab. Falls back to a plain ACTION_VIEW
+     * Intent if Custom Tabs is unavailable on the device (e.g. no
+     * Chrome / WebView-only ROM).
+     *
+     * [fix36] Do NOT use [CustomTabsIntent.launchUrl]: it startActivity()s
+     * without FLAG_ACTIVITY_NEW_TASK, and our callers pass `view.context`
+     * — a ContextThemeWrapper around the Compose AndroidView, not an
+     * Activity — so launchUrl threw 100% of the time and every hand-off
+     * silently degraded to a full-page ACTION_VIEW in the default
+     * browser (acceptance 2026-12-01, P0-1; invisible on devices whose
+     * default browser is Chrome, obvious where it is not). Build the
+     * intent, add NEW_TASK ourselves, and start it directly. No
+     * setPackage: the Custom Tab provider is the user's default browser,
+     * whose session the hand-off is supposed to share.
      */
     fun openInCustomTab(context: Context, url: String) {
-        try {
-            CustomTabsIntent.Builder()
-                .setShowTitle(true)
-                .setUrlBarHidingEnabled(false)
-                .build()
-                .launchUrl(context, Uri.parse(url))
+        val uri = Uri.parse(url)
+        val customTabIntent = CustomTabsIntent.Builder()
+            .setShowTitle(true)
+            .setUrlBarHidingEnabled(false)
+            .build()
+            .intent
+            .setData(uri)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { context.startActivity(customTabIntent) }.isSuccess) {
             AppLogger.info(TAG, "opened in Custom Tab: $url")
-        } catch (t: Throwable) {
-            AppLogger.warning(TAG, "Custom Tab launch failed, falling back to ACTION_VIEW: ${t.message}")
-            runCatching {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
-            }
+            return
+        }
+        AppLogger.warning(TAG, "Custom Tab launch failed, falling back to ACTION_VIEW")
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, uri)
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
         }
     }
 }
