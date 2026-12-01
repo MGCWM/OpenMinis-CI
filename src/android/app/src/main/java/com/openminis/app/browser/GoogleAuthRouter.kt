@@ -5,58 +5,88 @@ import android.content.Intent
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
 import com.openminis.app.logging.AppLogger
-import java.net.URI
 
 /**
- * Routes navigation to Google login / OAuth domains out of our in-app
- * WebView and into a Chrome Custom Tab. Google permanently disallows
- * WebView-based sign-in (multi-signal detection: UA, X-Requested-With,
- * Sec-CH-UA, JS surface, TLS ClientHello), so any in-app WebView attempt
- * to reach these domains hits 403 disallowed_useragent. Custom Tabs run
- * in the user's real Chrome process — they share Chrome's cookie jar
- * and Google policy explicitly permits them.
+ * Decides what happens when a WebView navigates to a Google auth domain.
+ * There are TWO different answers depending on who is browsing (fix35 —
+ * the old single predicate `shouldRouteExternally` lied: the same `true`
+ * meant opposite things at its call sites, see TRAPS #12):
  *
- * After the user finishes auth in the Custom Tab, cookies stay in
- * Chrome (not in our WebView). For the user's own browsing this is a
- * one-time flow; for `browser_use` agent calls the LLM should be told
- * the page can't be agentically traversed and to ask the user to copy
- * results back into chat — see ChatViewModel.buildSystemPrompt.
+ *  - Agent browser ([isGoogleAuthFlow]): the navigation STAYS in the
+ *    WebView; BrowserUseManager borrows the local entry proxy, because on
+ *    networks where Google is unreachable the direct dial dies with a TLS
+ *    reset (fix25→fix33). The URL must come back to the same WebView, so
+ *    no Chrome hand-off happens here.
+ *  - User browsing ([shouldHandOffToChrome]): the navigation is handed to
+ *    a Chrome Custom Tab via [openInCustomTab]. Google disallows WebView
+ *    sign-in for the user's own browsing; Custom Tabs run in the user's
+ *    real Chrome process and share its cookie jar.
+ *
+ * Both predicates share the built-in default list ([GoogleAuthHosts]),
+ * because Google blocks both paths. Custom additions are stored
+ * SEPARATELY per predicate (fix34, [GoogleAuthConfig]) so a user-added
+ * host only affects the path they added it for.
  */
 object GoogleAuthRouter {
     private const val TAG = "GoogleAuthRouter"
 
-    /**
-     * Domains that, when navigated to from any in-app WebView, must be
-     * handed off to Chrome Custom Tab. Subdomains match (suffix check).
-     */
-    private val GOOGLE_AUTH_HOSTS = listOf(
-        "accounts.google.com",
-        "signin.google.com",
-        "myaccount.google.com",
-        "oauth2.googleapis.com",
-        "accounts.youtube.com",
-        // [fix26] The OAuth dance hops across these too (consent screens,
-        // JS/CSS origins, recaptcha). All Google-owned, all refused by the
-        // same TLS reset on a direct connection.
-        "www.google.com",
-        "ssl.google.com",
-        "www.gstatic.com",
-        "www.recaptcha.net",
-        "clients2.google.com",
-        "play.google.com",
-    )
+    // Raw custom-list text, loaded by [init] and kept in sync by the
+    // setters below. The predicates take no Context (their call sites are
+    // WebView callbacks), so they read these caches.
+    @Volatile
+    private var proxyBorrowExtraRaw: String = ""
 
-    /** Returns true if [url] should be opened externally (Custom Tab). */
-    fun shouldRouteExternally(url: String?): Boolean {
-        if (url.isNullOrEmpty()) return false
-        return hostIsGoogleAuth(url)
+    @Volatile
+    private var chromeHandoffExtraRaw: String = ""
+
+    /** Load both custom lists from storage. Called once from MinisApp. */
+    fun init(context: Context) {
+        proxyBorrowExtraRaw = GoogleAuthConfig.proxyBorrowExtra(context)
+        chromeHandoffExtraRaw = GoogleAuthConfig.chromeHandoffExtra(context)
     }
 
-    /** [fix26] Public host-level test: is this URL on a Google auth domain? */
-    fun hostIsGoogleAuth(url: String?): Boolean {
-        if (url.isNullOrEmpty()) return false
-        val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
-        return GOOGLE_AUTH_HOSTS.any { host == it || host.endsWith(".$it") }
+    /**
+     * Agent path: true when [url] is on the Google-auth flow list
+     * (defaults + proxy-borrow additions). True means "borrow the entry
+     * proxy and stay in this WebView" — NOT "open externally".
+     */
+    fun isGoogleAuthFlow(url: String?): Boolean =
+        GoogleAuthHosts.isAuthUrl(url, proxyBorrowExtraRaw)
+
+    /**
+     * User-browsing path: true when [url] should be handed off to Chrome
+     * (defaults + Chrome hand-off additions).
+     */
+    fun shouldHandOffToChrome(url: String?): Boolean =
+        GoogleAuthHosts.isAuthUrl(url, chromeHandoffExtraRaw)
+
+    /** Current raw text of the proxy-borrow additions (for Settings UI). */
+    fun proxyBorrowExtra(context: Context): String {
+        proxyBorrowExtraRaw = GoogleAuthConfig.proxyBorrowExtra(context)
+        return proxyBorrowExtraRaw
+    }
+
+    /** Current raw text of the Chrome hand-off additions (for Settings UI). */
+    fun chromeHandoffExtra(context: Context): String {
+        chromeHandoffExtraRaw = GoogleAuthConfig.chromeHandoffExtra(context)
+        return chromeHandoffExtraRaw
+    }
+
+    fun setProxyBorrowExtra(context: Context, raw: String) {
+        GoogleAuthConfig.setProxyBorrowExtra(context, raw)
+        proxyBorrowExtraRaw = raw
+    }
+
+    fun setChromeHandoffExtra(context: Context, raw: String) {
+        GoogleAuthConfig.setChromeHandoffExtra(context, raw)
+        chromeHandoffExtraRaw = raw
+    }
+
+    /** "Restore defaults": clear both custom lists (defaults are built in). */
+    fun clearExtras(context: Context) {
+        GoogleAuthConfig.clearExtras(context)
+        proxyBorrowExtraRaw = ""
+        chromeHandoffExtraRaw = ""
     }
 
     /**

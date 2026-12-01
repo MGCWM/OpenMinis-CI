@@ -848,7 +848,7 @@ class BrowserUseManager(
                 // was already proxied. URL stays in this WebView, so the
                 // redirect_uri comes back to THIS jar — no Chrome handoff, no
                 // "logged in but the app still spins" split-jar problem.
-                if (GoogleAuthRouter.shouldRouteExternally(urlStr)) {
+                if (GoogleAuthRouter.isGoogleAuthFlow(urlStr)) {
                     WebViewNetworkProxy.beginGoogleAuthOverride(borrowToken)
                     // [fix32] The profile UA is pinned to Chrome/134 while
                     // this device's WebView is 138. Google cross-checks the
@@ -888,7 +888,7 @@ class BrowserUseManager(
                 // server-side 302, which shouldOverrideUrlLoading may not see.
                 // Whichever non-Google host we land on, the borrowed entry
                 // proxy goes back to whatever the browser route says.
-                if (!GoogleAuthRouter.hostIsGoogleAuth(url)) {
+                if (!GoogleAuthRouter.isGoogleAuthFlow(url)) {
                     WebViewNetworkProxy.endGoogleAuthOverride(borrowToken)
                     // [fix32] Leaving the auth dance: put the tab's profile UA
                     // back so the site itself renders with the profile the

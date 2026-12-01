@@ -268,6 +268,11 @@ class MinisApp : Application(), ImageLoaderFactory {
         runCatching {
             com.openminis.app.browser.UserAgentProfile.initFromWebView(this)
         }
+        // [fix34] Load the user's extra Google-auth domain lists once, so
+        // GoogleAuthRouter's context-free predicates see them.
+        runCatching {
+            com.openminis.app.browser.GoogleAuthRouter.init(this)
+        }
         // [T-android-tls-trust-error] Localized text for a rejected certificate;
         // LLMError has no Context of its own.
         com.openminis.app.data.model.CertificateErrorText.resolver = { kind, host ->

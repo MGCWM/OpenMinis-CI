@@ -145,7 +145,7 @@ class WebViewHolder(
                 val urlStr = request.url?.toString()
                 // T234: Google permanently disallows WebView for sign-in /
                 // OAuth. Hand auth-domain navigation to Chrome Custom Tab.
-                if (com.openminis.app.browser.GoogleAuthRouter.shouldRouteExternally(urlStr)) {
+                if (com.openminis.app.browser.GoogleAuthRouter.shouldHandOffToChrome(urlStr)) {
                     if (urlStr != null) {
                         com.openminis.app.browser.GoogleAuthRouter.openInCustomTab(view.context, urlStr)
                     }
