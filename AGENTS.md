@@ -26,6 +26,7 @@ git config collab.agent minis-b    # 你的身份，必须与另一个 AI 不同
 | `docs/collab/DECISIONS.md` | 已定死的技术决策，不要再提"要不要换成 X" |
 | `docs/collab/PROTOCOL.md` | 协作协议全文（认领、日志、提交规范、交接） |
 | `docs/collab/LOG.md` | 最近发生了什么（倒序看最后几条就够） |
+| `docs/collab/HANDOFF.md` | 如果你是**第二个接手的人/AI**，先读这个：拿代码、接手、禁止事项 |
 
 ---
 
