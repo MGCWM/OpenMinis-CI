@@ -489,61 +489,20 @@ class BrowserUseManager(
     // is matched correctly and foreign tabs cannot release our borrow.
     val borrowToken: Int = System.identityHashCode(this)
 
-    // [fix32] Google refuses sign-in when the UA's Chrome version disagrees
-    // with the Sec-CH-UA client hints the WebView sends (they carry the REAL
-    // Chromium version). Profile UAs are pinned to 134 while this device runs
-    // 138, so on Google auth hosts we swap in a clean mobile Chrome UA built
-    // from the WebView's own default UA — same version, no "; wv" marker.
-    private var googleAuthUaApplied = false
-    private var cleanGoogleUa: String? = null
-
-    private fun googleAuthUserAgent(): String? {
-        cleanGoogleUa?.let { return it }
-        val raw = runCatching {
-            android.webkit.WebSettings.getDefaultUserAgent(webView.context)
-        }.getOrNull() ?: return null
-        val cleaned = raw
-            .replace("; wv", "")
-            .replace("Version/4.0 ", "")
-            .replace(Regex(" Build/[^;)]+"), "")
-            .trim()
-        cleanGoogleUa = cleaned
-        return cleaned
-    }
-
-    /** Present a real-version mobile Chrome identity for Google sign-in.
-     *
-     * [fix33] Only the DESKTOP profile needs this: its UA claims X11 while the
-     * WebView's client hints still say Android. The MOBILE profile is already
-     * self-consistent — its UA is built from the device token and the real
-     * Chrome major ([UserAgentProfile.initFromWebView]) — so it is left
-     * untouched, which also keeps this off the reload path entirely.
-     *
-     * [fix37] @return true when this call actually CHANGED the UA string.
-     * Changing WebSettings.userAgentString mid-navigation makes Chromium
-     * restart the in-flight load, which can eat the pending navigation
-     * (P0-3: on a tab with a committed document the URL stayed on the old
-     * page; on the pool's blank placeholder it stayed about:blank). The
-     * caller must therefore swallow the current navigation and re-issue
-     * it once the UA is settled — see shouldOverrideUrlLoading. */
-    private fun enterGoogleAuthIdentity(): Boolean {
-        if (currentProfile != UserAgentProfile.DESKTOP_CHROME) return false
-        val ua = googleAuthUserAgent() ?: return false
-        googleAuthUaApplied = true
-        if (runCatching { webView.settings.userAgentString }.getOrNull() == ua) return false
-        runCatching { webView.settings.userAgentString = ua }
-        Log.i(TAG, "[fix33] Google auth UA: desktop profile swapped to real-version mobile Chrome")
-        return true
-    }
-
-    /** Restore the tab's configured profile UA after the auth dance. */
-    private fun leaveGoogleAuthIdentity() {
-        if (!googleAuthUaApplied) return
-        googleAuthUaApplied = false
-        val ua = if (currentProfile == UserAgentProfile.CUSTOM && !appliedCustomUA.isNullOrEmpty())
-            appliedCustomUA else currentProfile.userAgentString
-        if (ua != null) runCatching { webView.settings.userAgentString = ua }
-    }
+    // [fix38] The fix32/fix33 Google-auth UA swap (enterGoogleAuthIdentity /
+    // leaveGoogleAuthIdentity / googleAuthUserAgent) is GONE — deliberately.
+    // Device evidence (fix37 acceptance, 2026-12-01): since fix33 baked the
+    // real engine version into profile UAs, the UA and Sec-CH-UA hints are
+    // self-consistent and Google accepts the DESKTOP profile UA as-is (a
+    // full sign-in step ran: "account not found", not "browser may not be
+    // secure"). The swap's only remaining effect was harm: writing
+    // WebSettings.userAgentString restarts the current document, which ate
+    // navigations (P0-3). fix37's swallow-and-reissue could not save it —
+    // the restart swallowed the re-issued loadUrl too, and the UA restore
+    // in onPageFinished re-armed the swap for the next click (stable loop,
+    // link-click path 2/2 failures). Do not reintroduce a UA swap on this
+    // path; if Google ever demands a different UA again, change it only
+    // while no navigation is in flight (DECISIONS D9).
 
     // [T-android-init-script-remove-noop-2026-10] Handles of noop replacement scripts
     // used to disarm removes on providers where ScriptHandler.remove() is a no-op.
@@ -555,8 +514,8 @@ class BrowserUseManager(
 
     /**
      * [T-android-google-auth-stealth-2026-10] The custom UA string the pool
-     * last applied (if any). Kept so the Google-auth UA swap can restore the
-     * exact UA the tab was on before it entered a Google auth domain.
+     * last applied (if any). (Historically also read by the Google-auth UA
+     * swap's restore path; that swap was deleted in fix38, DECISIONS D9.)
      */
     private var appliedCustomUA: String? = null
 
@@ -859,30 +818,13 @@ class BrowserUseManager(
                 // "logged in but the app still spins" split-jar problem.
                 if (GoogleAuthRouter.isGoogleAuthFlow(urlStr)) {
                     WebViewNetworkProxy.beginGoogleAuthOverride(borrowToken)
-                    // [fix32] The profile UA is pinned to Chrome/134 while
-                    // this device's WebView is 138. Google cross-checks the
-                    // UA version against the Sec-CH-UA hints WebView sends
-                    // (real version) and answers "此浏览器或应用可能不安全"
-                    // on a mismatch. Swap in a clean mobile-Chrome UA built
-                    // from the real default UA: same version, no "; wv".
-                    //
-                    // [fix37] If the swap actually changed the UA, do NOT
-                    // let this navigation continue: Chromium treats a UA
-                    // change as a renderer-config change and restarts the
-                    // in-flight load, racing the commit — on a tab with a
-                    // committed document the navigation is dropped (URL
-                    // stays on the previous page; on the pool placeholder
-                    // it stays about:blank — P0-3, acceptance 2026-12-01,
-                    // A/B matrix: swapped 4x -> 3 failures, unswapped 3x
-                    // -> 0). Swallow this navigation, then re-issue it
-                    // with the UA already settled.
-                    val uaChanged = enterGoogleAuthIdentity()
-                    Log.i(TAG, "Google auth: in-WebView + borrowed entry proxy + real-version UA")
-                    if (uaChanged && urlStr != null) {
-                        val target = urlStr
-                        view.post { runCatching { view.loadUrl(target) } }
-                        return true
-                    }
+                    // [fix38] No UA swap here any more (fix32/fix33's swap
+                    // deleted, DECISIONS D9): profile UAs carry the real
+                    // engine version since fix33, Google accepts them, and
+                    // writing WebSettings mid-navigation restarted the load
+                    // and ate it (P0-3). Arm the borrow and let the
+                    // navigation through — nothing else.
+                    Log.i(TAG, "Google auth: in-WebView + borrowed entry proxy")
                     return false
                 }
                 // Any non-Google navigation means the auth dance is over
@@ -915,24 +857,18 @@ class BrowserUseManager(
                 // proxy goes back to whatever the browser route says.
                 if (!GoogleAuthRouter.isGoogleAuthFlow(url)) {
                     WebViewNetworkProxy.endGoogleAuthOverride(borrowToken)
-                    // [fix37] The profile-UA restore (leaveGoogleAuthIdentity)
-                    // moved to onPageFinished: restoring the UA here, at page
-                    // START, put a second WebSettings change inside the same
-                    // navigation the enter-side swap had just restarted —
-                    // the two changes raced and the borrow/UA state flapped
-                    // (borrow ended ~90ms after it armed, acceptance
-                    // 2026-12-01 §3.2). At page FINISH the document has
-                    // committed, so the restore can no longer eat a
-                    // navigation; the googleAuthUaApplied flag bounds it
-                    // to one application.
+                    // [fix38] No UA restore here either — the swap it used
+                    // to undo no longer exists (DECISIONS D9).
                 }
-                // [fix33] NOTE: no UA change on this path any more. fix32 called
-                // enterGoogleAuthIdentity() here — inside onPageStarted, i.e.
-                // *after* the load had started — and Chromium restarts the load
-                // whenever settings.userAgentString changes, which re-entered
-                // onPageStarted and reloaded forever. Profile UAs now carry the
-                // device's real engine version (UserAgentProfile.initFromWebView),
-                // so Google sees a self-consistent identity with no per-host swap.
+                // [fix33→fix38] NOTE: no UA change on the auth path at all
+                // any more. fix32 swapped the UA inside onPageStarted and
+                // Chromium restarted the load on every swap (infinite
+                // reload); fix33 confined the swap to shouldOverride, where
+                // it still ate navigations (P0-3); fix38 deleted the swap
+                // entirely — profile UAs carry the device's real engine
+                // version (UserAgentProfile.initFromWebView), so Google
+                // sees a self-consistent identity with no per-host swap
+                // (DECISIONS D9).
                 // [fix31] Every top-level page gets a fresh 407 budget, so a
                 // page that once struggled cannot permanently disable auth for
                 // the rest of the session.
@@ -947,12 +883,6 @@ class BrowserUseManager(
                 _isLoading.value = false
                 _currentURL.value = url ?: ""
                 _pageTitle.value = view.title ?: ""
-                // [fix37] Leaving the auth dance (see onPageStarted): once a
-                // non-Google page has COMMITTED, put the tab's profile UA
-                // back so subsequent sites render with the chosen profile.
-                if (!GoogleAuthRouter.isGoogleAuthFlow(url)) {
-                    leaveGoogleAuthIdentity()
-                }
                 // [T-android-browser-origin-overrides-2026-10] Keep the saved-tab
                 // set fresh; the override applier is a per-origin no-op here.
                 onPageChanged?.invoke(url)

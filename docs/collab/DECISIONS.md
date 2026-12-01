@@ -88,7 +88,7 @@ upstream Android 侧 147k 行 vs tall2 独有 8.9k 行（65 commits）→ 移植
 |---|---|---|
 | `X-Requested-With` header 去不掉 | 留着 | API 23+ 无法改请求头；实测未触发 Google 检测 |
 | `GoogleAuthRouter` 域名清单硬编码 | 待改 | 加站点要重打包，可改配置项 |
-| 桌面 profile 进 Google 域仍切移动 UA | 保留 | 桌面 UA 说 X11 而 hints 是 Android，矛盾无法消除 |
+| 桌面 profile 进 Google 域仍切移动 UA | **已删（fix38 / D9）** | 实测桌面 UA 被 Google 接受，交换只剩吃导航的害处 |
 | 401/407 之外的认证失败静默 | 保留 | 目前只处理代理认证 |
 
 ---
@@ -104,3 +104,14 @@ upstream Android 侧 147k 行 vs tall2 独有 8.9k 行（65 commits）→ 移植
   - `google_auth.chrome_handoff_extra_hosts`：用户浏览跳 Chrome 清单的额外域名（原始自由文本）
 - 生效清单 = 内置默认 11 个 ∪ 自定义（只能追加不能删默认）；归一化与护栏（必须含点、只收 ASCII）以 `GoogleAuthHosts` 为准，探针 p34 46 条断言是其规格。
 - UI 在 设置 > 网络 > 路由页「Google 登录域名」区：两个输入框分开、各自标注影响路径；默认清单只读展示；「恢复默认」= 清空两个自定义 key。
+
+---
+
+## D9. Google 登录路径禁止 UA 交换（fix38 定版，推翻 D7 的「保留」行）
+
+（2026-12，fix37 验收后定版）
+
+- agent 路径命中 Google 域时**只借代理、不换 UA**：`BrowserUseManager` 不再写 `WebSettings.userAgentString` 做 Google 身份伪装（fix32/fix33 的 `enterGoogleAuthIdentity` / `leaveGoogleAuthIdentity` 已整段删除）。
+- 依据（真机证据，minis-a 2026-12-01）：fix33 把真实引擎版本烤进 profile UA 后，UA 与 Sec-CH-UA 自洽，桌面 UA 实测被 Google 接受（走完一步登录流程、返回「找不到此账号」而非「浏览器可能不安全」）。而任何在导航期间写 userAgentString 都会让 Chromium 重启当前文档：fix33 形态下与 commit 竞态吃导航（P0-3），fix37 的「吃掉+重发」形态下重发也被重启吞掉且 leave 还原使下一击再交换，形成稳定坏循环（链接点击 2/2 失败）。
+- 若未来 Google 改判必须换 UA：只许在**没有 in-flight 导航**时换（如建 tab 时按目标预设），或用单请求 header UA；禁止在 `shouldOverrideUrlLoading` / `onPageStarted` / `onPageFinished` 里改 UA。
+- D7 表中「桌面 profile 进 Google 域仍切移动 UA」一行作废，以本条为准。
