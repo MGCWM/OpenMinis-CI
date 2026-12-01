@@ -28,8 +28,7 @@
     "blocked": null,
     "next_up": [
       "P0-3: agent 打开 accounts.google.com 白屏 — 真机抓完整请求轨迹后定点修（见 05 号卡排查清单）",
-      "fix36 真机复验: T1/T5 Custom Tab + 补测 T4c",
-      "桌面 profile 进 Google 域仍切移动 UA（DECISIONS D7 定死，保留）"
+      "fix36 真机复验: T1/T5 Custom Tab + 补测 T4c"
     ]
   },
   "known_issues": [
@@ -44,7 +43,7 @@
       "id": "K3",
       "severity": "high",
       "title": "P0-3: agent 路径打开 accounts.google.com 白屏（about:blank）",
-      "detail": "根因已锁定（minis-a 2026-12-01 fix36 验收 A/B 矩阵）：shouldOverrideUrlLoading 里 enterGoogleAuthIdentity 在导航进行中改 UA，Chromium 重启 in-flight load 与 commit 竞态——交换 4 次败 3 次（全在已有文档的 tab），未交换 3 次全成；fix35 的 about:blank 与本次「停在旧页」是同一 bug 两种外显。fix37 已落（5d5f773）：enter 返回是否真改 UA，改了就吃掉本次导航、UA 落定后重发 loadUrl；leave 从 onPageStarted 挪到 onPageFinished。待 CI + 真机回归 A~F。",
+      "detail": "fix37（吃掉导航+重发）真机未过：链接点击 2/2 失败——UA 变更的重启把重发的 loadUrl 也吞了，onPageFinished 的 leave 还原又让下一次点击再交换（borrow +10ms 就 ended）。决定性新证据：不交换时桌面 UA 实测被 Google 接受（走完一步登录、返回找不到账号而非不安全提示），fix33 后 UA 与 Sec-CH-UA 已自洽，交换纯属负担。fix38 已删整套交换（3d8cbe0，DECISIONS D9 定版禁再引入），待 CI + 按报告 §6 标准真机复验（点链接连 5 次全成）。",
       "owner": "minis-b"
     },
     {
@@ -71,7 +70,6 @@
   "in_progress": [],
   "next_up": [
     "P0-3: agent 打开 accounts.google.com 白屏 — 真机抓完整请求轨迹后定点修（见 05 号卡排查清单）",
-    "fix36 真机复验: T1/T5 Custom Tab + 补测 T4c",
-    "桌面 profile 进 Google 域仍切移动 UA（DECISIONS D7 定死，保留）"
+    "fix36 真机复验: T1/T5 Custom Tab + 补测 T4c"
   ]
 }
