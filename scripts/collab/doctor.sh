@@ -51,8 +51,13 @@ fi
 echo "== 6. 状态一致性 =="
 S=$(python3 -c "import json;print(json.load(open('docs/collab/state.json'))['head_commit'])" 2>/dev/null || echo "?")
 H2=$(git rev-parse --short HEAD)
-[ "$S" = "$H2" ] && ok "state.json head_commit 与 HEAD 一致 ($H2)" \
-  || warn "state.json 记的是 $S，实际 HEAD 是 $H2（跑 state.sh set --commit $H2）"
+if [ "$S" = "$H2" ]; then
+  ok "state.json head_commit == HEAD ($H2)"
+elif git log --format=%h -5 | grep -qx "$S"; then
+  ok "state.json 记 $S（HEAD 前 5 个提交内，可接受——更新它会自己产生新提交）"
+else
+  warn "state.json 记的是 $S，落后超过 5 个提交（HEAD=$H2），跑 state.sh set --commit $H2"
+fi
 
 echo "== 7. 遗留锁 =="
 if [ -d docs/collab/locks ] && [ -n "$(ls -A docs/collab/locks 2>/dev/null)" ]; then
