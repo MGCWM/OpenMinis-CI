@@ -1,10 +1,10 @@
 {
   "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
-  "updated_at": "2026-12-01T12:14:41+08:00",
+  "updated_at": "2026-12-01T13:05:00+08:00",
   "updated_by": "minis-a",
   "branch": "tall2",
-  "head_commit": "03afdc87",
-  "head_subject": "chore(collab): doctor.sh — origin is informational, not a warning",
+  "head_commit": "10c36bd",
+  "head_subject": "feat(collab): push.sh — remote/branch/author guard that survives stripped hooks",
   "version": {
     "versionCode": 1500,
     "versionName": "1.15-ubuntu"
@@ -59,5 +59,10 @@
     "sandbox": "Ubuntu 24.04 PRoot arm64",
     "kotlinc": "/opt/kotlinc/bin/kotlinc",
     "repo": "/tmp/wk"
-  }
+  },
+  "in_progress": [],
+  "next_up": [
+    "GoogleAuthRouter 域名清单改配置项（browser 区域 / minis-b 接）",
+    "桌面 profile 进 Google 域仍切移动 UA（DECISIONS D7 定死，保留）"
+  ]
 }
