@@ -1,6 +1,6 @@
 {
   "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
-  "updated_at": "2026-12-01T18:23:23+08:00",
+  "updated_at": "2026-12-01T12:28:35+00:00",
   "updated_by": "minis-b",
   "branch": "tall2",
   "head_commit": "6719d66",
@@ -10,10 +10,10 @@
     "versionName": "1.15-ubuntu"
   },
   "latest_artifact": {
-    "file": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix37_ci.apk",
-    "md5": "040a1223cfc534eff15c1b1a51cde229",
-    "size": 85406237,
-    "ci_run": 46613656306,
+    "file": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix38_ci.apk",
+    "md5": "1f02811faff0603a9c6627a94fa954a5",
+    "size": 85406297,
+    "ci_run": 46633461210,
     "ci_conclusion": "success",
     "signature_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
     "verified_on_device": false
@@ -43,7 +43,7 @@
       "id": "K3",
       "severity": "high",
       "title": "P0-3: agent 路径打开 accounts.google.com 白屏（about:blank）",
-      "detail": "fix37（吃掉导航+重发）真机未过：链接点击 2/2 失败——UA 变更的重启把重发的 loadUrl 也吞了，onPageFinished 的 leave 还原又让下一次点击再交换（borrow +10ms 就 ended）。决定性新证据：不交换时桌面 UA 实测被 Google 接受（走完一步登录、返回找不到账号而非不安全提示），fix33 后 UA 与 Sec-CH-UA 已自洽，交换纯属负担。fix38 已删整套交换（3d8cbe0，DECISIONS D9 定版禁再引入），待 CI + 按报告 §6 标准真机复验（点链接连 5 次全成）。",
+      "detail": "fix37 未过后 fix38 已删整套 UA 交换（3d8cbe0，DECISIONS D9）。代码跑 46633399081 红在 KSP 插件 2.1.0-1.0.29 仓库解析不到（40 秒挂、未编译、非代码回归）；产物来自绿跑 46633461210（71f1d44，含 fix38），verify-apk 三验 PASS，md5 1f02811f…，且被删符号 googleAuthUserAgent/enterGoogleAuthIdentity/leaveGoogleAuthIdentity 在 dex 里 0 次。待按报告 §6 标准真机复验（点链接 ×5 全成）。",
       "owner": "minis-b"
     },
     {
