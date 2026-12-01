@@ -3,7 +3,7 @@
 - **日期**: 2026-12-01
 - **执行者**: minis-b
 - **起始提交**: dc3d417
-- **状态**: 进行中
+- **状态**: 已完成（P0-1 已修并出包；P0-3 排查收窄，待真机抓轨迹）
 
 ## 需求原文
 
@@ -45,9 +45,9 @@ cai 把 minis-a 的《fix35 真机验收报告》（2026-12-01 16:05）发给 mi
 ## 怎么验证的
 
 - [ ] 编译/探针：纯 Android 侧改动，无独立探针；逻辑等价于报告第 5 节给定的补丁
-- [ ] CI：（待填 run 号）
+- [x] CI：run 46604643006 全绿（success）
 - [ ] 真机：待 cai / minis-a 复跑 T1 / T5，验收标准 = logcat 出现 `opened in Custom Tab:`（而非 `Custom Tab launch failed`），且外部界面为带顶栏与返回箭头的 Custom Tab
-- [ ] 签名核验：（待 CI 产物 verify-apk）
+- [x] 签名核验：verify-apk 三验全 PASS — md5 `405f1671da3c98764954750e7471cb7e`，证书 5882d70f…（DER 1383B）对基线，dex 字符串常量（SP key / accounts.google.com / `opened in Custom Tab:`）在场；产物登记为 `MinisUbuntu_1.15-ubuntu-fix36_ci.apk`
 
 ## 对后续的影响
 
@@ -57,7 +57,7 @@ cai 把 minis-a 的《fix35 真机验收报告》（2026-12-01 16:05）发给 mi
 
 ## 遗留 / 下一步
 
-- [ ] CI 绿后 verify-apk 三验，产物登记 state（tag 建议 fix36）
+- [x] CI 绿后 verify-apk 三验，产物登记 state（fix36，见上）
 - [ ] 真机复跑 T1 / T5（验收标准见上）+ 补测 T4c（用户路径点 www.google.com 是否被踢出）
 - [ ] P0-3：真机抓完整请求轨迹 + 同刻 logcat（重点看 identifier 的 [main] GET 有无、borrow arm 的时序、有无 releaseTabResources 的 teardown 日志），再定点修
-- [ ] state.json：fix35 产物 `verified_on_device` —— 验收报告已证语义拆分真机生效（T1/T2/T3/T5/T6/T4a），可置 true；备注 T4b（=P0-3）未过
+- [x] state.json：已登记 fix36 产物（verified_on_device=false，未真机测）；fix35 验收结论记入 known_issues K4，P0-3 记为 K3（high，未修）

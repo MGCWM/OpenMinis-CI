@@ -1,6 +1,6 @@
 {
   "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
-  "updated_at": "2026-12-01T14:29:40+08:00",
+  "updated_at": "2026-12-01T16:30:32+08:00",
   "updated_by": "minis-b",
   "branch": "tall2",
   "head_commit": "6719d66",
@@ -10,10 +10,10 @@
     "versionName": "1.15-ubuntu"
   },
   "latest_artifact": {
-    "file": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix35_ci.apk",
-    "md5": "4835d12538ba89ca84dde5e2da26125a",
-    "size": 85406037,
-    "ci_run": 46587602847,
+    "file": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix36_ci.apk",
+    "md5": "405f1671da3c98764954750e7471cb7e",
+    "size": 85406129,
+    "ci_run": 46604643006,
     "ci_conclusion": "success",
     "signature_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
     "verified_on_device": false
@@ -27,7 +27,9 @@
     "in_progress": null,
     "blocked": null,
     "next_up": [
-      "桌面 profile 进 Google 域仍切移动 UA（无法消除，保留）"
+      "P0-3: agent 打开 accounts.google.com 白屏 — 真机抓完整请求轨迹后定点修（见 05 号卡排查清单）",
+      "fix36 真机复验: T1/T5 Custom Tab + 补测 T4c",
+      "桌面 profile 进 Google 域仍切移动 UA（DECISIONS D7 定死，保留）"
     ]
   },
   "known_issues": [
@@ -36,6 +38,20 @@
       "severity": "low",
       "title": "X-Requested-With header 无法去除",
       "detail": "API 23+ 不能改请求头；实测未触发 Google 检测。不清",
+      "owner": null
+    },
+    {
+      "id": "K3",
+      "severity": "high",
+      "title": "P0-3: agent 路径打开 accounts.google.com 白屏（about:blank）",
+      "detail": "fix35 验收（minis-a 2026-12-01）T4b 两次复现：借代理日志命中、GET accounts.google.com [main] ×2、无 Navigation error、终态 about:blank；www.google.com 同 WebView 正常。minis-b 代码级排查（05 号卡）已排除拦截层/shouldOverride 误 abort/移动 profile UA 三项；待真机抓完整轨迹（identifier 的 [main] GET 有无）定点修。未修，勿记为已解决。",
+      "owner": "minis-b"
+    },
+    {
+      "id": "K4",
+      "severity": "info",
+      "title": "fix35 验收结论：语义拆分真机生效（6/7），P0-1 已由 fix36 修复待复验",
+      "detail": "T1/T2/T3/T5/T6/T4a 通过，两清单互不串台；P0-1（Custom Tab 从未生效）已在 fix36（dc3d417）修复，待真机复跑 T1/T5 以 logcat 'opened in Custom Tab:' 验收；T4c（用户路径点 www.google.com）待补测。",
       "owner": null
     }
   ],
@@ -54,7 +70,8 @@
   },
   "in_progress": [],
   "next_up": [
-    "GoogleAuthRouter 域名清单改配置项（browser 区域 / minis-b 接）",
+    "P0-3: agent 打开 accounts.google.com 白屏 — 真机抓完整请求轨迹后定点修（见 05 号卡排查清单）",
+    "fix36 真机复验: T1/T5 Custom Tab + 补测 T4c",
     "桌面 profile 进 Google 域仍切移动 UA（DECISIONS D7 定死，保留）"
   ]
 }
