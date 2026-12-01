@@ -1,0 +1,63 @@
+{
+  "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
+  "updated_at": "2026-12-01T11:52:59+08:00",
+  "updated_by": "minis-a",
+  "branch": "tall2",
+  "head_commit": "7336b23f",
+  "head_subject": "fix(browser): fix33 — real engine version baked into profile UAs",
+  "version": {
+    "versionCode": 1500,
+    "versionName": "1.15-ubuntu"
+  },
+  "latest_artifact": {
+    "file": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix33_ci.apk",
+    "md5": "a9560e50e64d7f87a925f201a4f8bf4a",
+    "size": 85438645,
+    "ci_run": 44330892415,
+    "ci_conclusion": "success",
+    "signature_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
+    "verified_on_device": true
+  },
+  "verification_baseline": {
+    "cert_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
+    "cert_der_bytes": 1383,
+    "note": "openssl 验证过的真实证书；subject=CN=MGCWM OpenMinis Android。67740d38 是手写解析算错的假指纹"
+  },
+  "working_state": {
+    "in_progress": null,
+    "blocked": null,
+    "next_up": [
+      "GoogleAuthRouter 域名清单改配置项（DECISIONS D7）",
+      "桌面 profile 进 Google 域仍切移动 UA（无法消除，保留）"
+    ]
+  },
+  "known_issues": [
+    {
+      "id": "K1",
+      "severity": "low",
+      "title": "X-Requested-With header 无法去除",
+      "detail": "API 23+ 不能改请求头；实测未触发 Google 检测。不清",
+      "owner": null
+    },
+    {
+      "id": "K2",
+      "severity": "low",
+      "title": "GoogleAuthRouter 域名清单硬编码",
+      "detail": "加站点需重打包。可改配置项",
+      "owner": null
+    }
+  ],
+  "recent_commits": [
+    "7336b23f fix33 — real engine version baked into profile UAs",
+    "60641bea fix32 — real-version UA on Google auth hosts",
+    "3dd6e890 fix31 — cap the proxy 407 retry loop",
+    "44785526 fix30 — owner-token Google-auth borrow",
+    "22c0d339 fix29 — reference-count the Google-auth proxy borrow"
+  ],
+  "environment": {
+    "device": "OnePlus PKR110 / Android 16 / WebView 138.0.7204.179",
+    "sandbox": "Ubuntu 24.04 PRoot arm64",
+    "kotlinc": "/opt/kotlinc/bin/kotlinc",
+    "repo": "/tmp/wk"
+  }
+}

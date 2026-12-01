@@ -1,0 +1,36 @@
+#!/bin/sh
+# .githooks/commit-msg — 检查多 AI 协作必需的 trailer（警告不阻止）
+#
+# 启用：git config core.hooksPath .githooks
+# 关闭：git config --unset core.hooksPath
+
+MSG_FILE="$1"
+MSG=$(cat "$MSG_FILE")
+
+# merge / revert / 脚手架提交放行
+case "$MSG" in
+  Merge*|Revert*|"chore(collab)"*|"Initial"*) exit 0 ;;
+esac
+
+MISSING=""
+echo "$MSG" | grep -qE '^Agent:[[:space:]]*\S'   || MISSING="$MISSING Agent"
+echo "$MSG" | grep -qE '^Session:[[:space:]]*\S' || MISSING="$MISSING Session"
+echo "$MSG" | grep -qE '^Verified:[[:space:]]*\S'|| MISSING="$MISSING Verified"
+
+if [ -n "$MISSING" ]; then
+  echo ""
+  echo "  [collab] 提交信息缺少 trailer:$MISSING"
+  echo "  规范见 AGENTS.md 第 2 节，例："
+  echo ""
+  echo "    fix(browser): fix34 — 一句话摘要"
+  echo ""
+  echo "    Agent: minis-a"
+  echo "    Session: 3e655800"
+  echo "    Verified: CI 44330892415 绿 + 真机验证"
+  echo "    Area: browser"
+  echo ""
+  echo "  （只是提醒，提交照常进行）"
+  echo ""
+fi
+
+exit 0
