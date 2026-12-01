@@ -1,0 +1,10 @@
+{
+  "area": "docs",
+  "agent": "minis-b",
+  "session": "3214",
+  "since": "2026-12-01T04:59:47Z",
+  "expires_epoch": 1796106587,
+  "ttl_minutes": 90,
+  "note": "minis-b 接管登记",
+  "host": "htch-runtime"
+}
