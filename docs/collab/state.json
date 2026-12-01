@@ -16,7 +16,7 @@
     "ci_run": 46633461210,
     "ci_conclusion": "success",
     "signature_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
-    "verified_on_device": false
+    "verified_on_device": true
   },
   "verification_baseline": {
     "cert_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
@@ -27,8 +27,10 @@
     "in_progress": null,
     "blocked": null,
     "next_up": [
-      "P0-3: agent 打开 accounts.google.com 白屏 — 真机抓完整请求轨迹后定点修（见 05 号卡排查清单）",
-      "fix36 真机复验: T1/T5 Custom Tab + 补测 T4c"
+      "可选深测: 默认路由切非直连后验证 proxy borrow 真 arm/restore（需 cai 改路由设置）",
+      "可选补测: mobile_chrome profile 点 Google 链接 1 次 + 多 tab 场景",
+      "可选: 完整登录（真实账号+密码+2FA）端到端验证",
+      "内置预览 minis://workspace/*.html 打不开（单独排；绕过=127.0.0.1 http.server）"
     ]
   },
   "known_issues": [
@@ -41,9 +43,9 @@
     },
     {
       "id": "K3",
-      "severity": "high",
-      "title": "P0-3: agent 路径打开 accounts.google.com 白屏（about:blank）",
-      "detail": "fix37 未过后 fix38 已删整套 UA 交换（3d8cbe0，DECISIONS D9）。代码跑 46633399081 红在 KSP 插件 2.1.0-1.0.29 仓库解析不到（40 秒挂、未编译、非代码回归）；产物来自绿跑 46633461210（71f1d44，含 fix38），verify-apk 三验 PASS，md5 1f02811f…，且被删符号 googleAuthUserAgent/enterGoogleAuthIdentity/leaveGoogleAuthIdentity 在 dex 里 0 次。待按报告 §6 标准真机复验（点链接 ×5 全成）。",
+      "severity": "resolved",
+      "title": "P0-3: agent 路径打开 accounts.google.com 白屏 — 已关闭（fix38 真机 5/5）",
+      "detail": "2026-12-01 21:19–21:23 fix38 真机验收全 PASS：桌面档+已有文档 tab+点链接进 accounts 5/5 提交到 /v3/signin/identifier 并渲染；borrow 持有 41s 无提前释放；[fix33] UA swapped 日志 0 次（交换已删净）；P0-1 无回归。遗留为可选深测（见 next_up），非缺陷。",
       "owner": "minis-b"
     },
     {
@@ -69,7 +71,9 @@
   },
   "in_progress": [],
   "next_up": [
-    "P0-3: agent 打开 accounts.google.com 白屏 — 真机抓完整请求轨迹后定点修（见 05 号卡排查清单）",
-    "fix36 真机复验: T1/T5 Custom Tab + 补测 T4c"
+    "可选深测: 默认路由切非直连后验证 proxy borrow 真 arm/restore（需 cai 改路由设置）",
+    "可选补测: mobile_chrome profile 点 Google 链接 1 次 + 多 tab 场景",
+    "可选: 完整登录（真实账号+密码+2FA）端到端验证",
+    "内置预览 minis://workspace/*.html 打不开（单独排；绕过=127.0.0.1 http.server）"
   ]
 }
