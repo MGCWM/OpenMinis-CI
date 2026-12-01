@@ -65,34 +65,39 @@ sh scripts/collab/verify-apk.sh <apk> [必须出现的dex符号...]
 
 ---
 
-## 2. 协作流程（六步）
+## 2. 工作流程（四步，轮流接手）
+
+**前提：两个 AI 不会同时干活，是同一个人轮流叫。** 所以不需要抢锁，需要的是把上下文留下来。
 
 ```sh
-# 1) 同步
-sh scripts/collab/sync.sh
+# 1) 开工：读简报 —— 上一个 AI 干了什么、现在什么状态、下一步是什么
+sh scripts/collab/brief.sh
 
-# 2) 认领区域（不认领就改 = 可能和另一个 AI 撞车）
-sh scripts/collab/claim.sh acquire chat "改会话窗口切分"
+# 2) 干活（小步提交，每个提交只做一件事）
 
-# 3) 干活（小步提交；每个提交只做一件事）
+# 3) 收工：写一张任务卡（这是唯一让下一手不迷失的东西）
+sh scripts/collab/task.sh new "fix34 GoogleAuthRouter 域名清单改配置项"
+#   编辑生成的 docs/collab/tasks/*.md，重点填：
+#   - 需求原文（用户原话）
+#   - 为什么这么改（不是 diff，是决策理由）
+#   - 对后续的影响（最容易丢，写详细）
+#   - 遗留 / 下一步
 
-# 4) 写日志（为什么这么做、验证了什么、下一步）
-sh scripts/collab/log.sh "fix34 完成" "改了什么：...
-为什么：...
-验证：...
-下一步：..."
-
-# 5) 更新仪表盘（一条命令，flag 形式）
-sh scripts/collab/state.sh set \
-  --commit "$(git rev-parse --short HEAD)" \
-  --artifact <apk路径> --ci <run_id> --md5 <md5> \
-  --cert 5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5 \
-  --verified true
-
-# 6) 提交 + 推送 + 释放
+# 4) 推送
 git add -A && git commit && sh scripts/collab/push.sh
-sh scripts/collab/claim.sh release chat
 ```
+
+**`brief.sh` 就是「另一个 AI 干了什么」的答案。** 它打印：当前 HEAD/产物、state.json 的下一步与已知问题、最近 5 张任务卡（含影响和 TODO）、11 条史前踩坑。
+
+### 什么时候才需要认领
+
+只有一种情况：**两个 AI 真的会同时改代码**。
+
+```sh
+sh scripts/collab/claim.sh acquire chat "说明"   # 不并发就跳过这步
+```
+
+同一个人轮流叫的话，跳过认领——否则忘了释放就把下一手堵 90 分钟。
 
 **提交信息尾部必须带 trailer**（让对方一眼看出是谁改的、怎么验的）：
 

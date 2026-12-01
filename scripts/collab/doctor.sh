@@ -68,10 +68,18 @@ fi
 
 echo "== 7. 遗留锁 =="
 if [ -d docs/collab/locks ] && [ -n "$(ls -A docs/collab/locks 2>/dev/null)" ]; then
-  warn "有未释放的锁：$(ls docs/collab/locks | tr '\n' ' ')"
-  sh scripts/collab/claim.sh status 2>/dev/null | sed 's/^/     /'
+  info "有区域锁：$(ls docs/collab/locks | tr '\n' ' ')（只有同时开工才需要，轮流接手可忽略）"
 else
-  ok "无遗留锁"
+  ok "无区域锁"
+fi
+
+echo "== 7b. 任务卡 =="
+TC=$(ls -1 docs/collab/tasks/*.md 2>/dev/null | grep -v INDEX | wc -l)
+if [ "$TC" -gt 0 ]; then
+  LAST=$(ls -1t docs/collab/tasks/*.md 2>/dev/null | grep -v INDEX | head -1)
+  ok "$TC 张任务卡，最新：$(head -1 "$LAST" | sed 's/^# //')"
+else
+  warn "还没有任务卡 —— 干完活要写 sh scripts/collab/task.sh new "标题""
 fi
 
 echo "== 8. 工作树 =="
