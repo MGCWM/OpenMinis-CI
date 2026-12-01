@@ -90,7 +90,7 @@ sh scripts/collab/state.sh set \
   --verified true
 
 # 6) 提交 + 推送 + 释放
-git add -A && git commit && git push ci tall2
+git add -A && git commit && sh scripts/collab/push.sh
 sh scripts/collab/claim.sh release chat
 ```
 
@@ -112,7 +112,7 @@ Area: browser
 ## 3. 出包流程（不能跳步）
 
 ```sh
-git push ci tall2                      # 触发 CI
+sh scripts/collab/push.sh              # 触发 CI（不用裸 git push）
 # 等 CI 绿（github api 查 run 状态）
 # 下载 artifact
 sh scripts/collab/verify-apk.sh <apk> '<dex符号>'   # md5+证书+符号三验

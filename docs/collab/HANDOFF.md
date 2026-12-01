@@ -59,12 +59,13 @@ sh scripts/collab/sync.sh            # 谁在做、做到哪、下一步
 ### 1. 推送目标只能是 `ci`
 
 ```sh
-git push ci tall2        # 正确（这个分支没配 upstream，裸 git push 会失败）
+sh scripts/collab/push.sh        # 正确（这个分支没配 upstream，裸 git push 会失败）
 ```
 
 - `origin` = `MGCWM/OpenMinis`，**是另一个仓库**，落后 52 个提交。推过去不出产物，还会让两条线分叉。
 - `upstream` = 官方仓库，只读。
-- `.githooks/pre-push` 会硬拦非 `ci` 的推送。
+- 推送一律走 `sh scripts/collab/push.sh`：它自己检查远端/分支/作者，先 fetch+rebase 再推。
+  **它是钩子失效时的兜底**——某些云沙箱会把 `core.hooksPath` 清空，`.githooks/pre-push` 就不再生效。
 
 ### 2. 不许手写 ASN.1 / APK 签名块解析
 
@@ -117,7 +118,7 @@ AGENT_ID=minis-b sh scripts/collab/claim.sh acquire chat "改会话窗口切分"
 kotlin -cp /tmp/kpNN probe.PNNKt
 
 # 2) 推送触发 CI
-git push ci tall2
+sh scripts/collab/push.sh
 
 # 3) 等 CI 绿，下载 artifact，三验
 sh scripts/collab/verify-apk.sh <apk路径>
@@ -136,7 +137,7 @@ sh scripts/collab/state.sh set --commit "$(git rev-parse --short HEAD)" \
 sh scripts/collab/claim.sh release <area>
 
 # 7) 推送
-git add -A && git commit && git push ci tall2
+git add -A && git commit && sh scripts/collab/push.sh
 ```
 
 ---
