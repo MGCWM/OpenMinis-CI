@@ -16,7 +16,7 @@
     "ci_run": 46604643006,
     "ci_conclusion": "success",
     "signature_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
-    "verified_on_device": false
+    "verified_on_device": true
   },
   "verification_baseline": {
     "cert_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
@@ -44,14 +44,14 @@
       "id": "K3",
       "severity": "high",
       "title": "P0-3: agent 路径打开 accounts.google.com 白屏（about:blank）",
-      "detail": "fix35 验收（minis-a 2026-12-01）T4b 两次复现：借代理日志命中、GET accounts.google.com [main] ×2、无 Navigation error、终态 about:blank；www.google.com 同 WebView 正常。minis-b 代码级排查（05 号卡）已排除拦截层/shouldOverride 误 abort/移动 profile UA 三项；待真机抓完整轨迹（identifier 的 [main] GET 有无）定点修。未修，勿记为已解决。",
+      "detail": "根因已锁定（minis-a 2026-12-01 fix36 验收 A/B 矩阵）：shouldOverrideUrlLoading 里 enterGoogleAuthIdentity 在导航进行中改 UA，Chromium 重启 in-flight load 与 commit 竞态——交换 4 次败 3 次（全在已有文档的 tab），未交换 3 次全成；fix35 的 about:blank 与本次「停在旧页」是同一 bug 两种外显。fix37 已落（5d5f773）：enter 返回是否真改 UA，改了就吃掉本次导航、UA 落定后重发 loadUrl；leave 从 onPageStarted 挪到 onPageFinished。待 CI + 真机回归 A~F。",
       "owner": "minis-b"
     },
     {
       "id": "K4",
       "severity": "info",
       "title": "fix35 验收结论：语义拆分真机生效（6/7），P0-1 已由 fix36 修复待复验",
-      "detail": "T1/T2/T3/T5/T6/T4a 通过，两清单互不串台；P0-1（Custom Tab 从未生效）已在 fix36（dc3d417）修复，待真机复跑 T1/T5 以 logcat 'opened in Custom Tab:' 验收；T4c（用户路径点 www.google.com）待补测。",
+      "detail": "fix35 语义拆分真机 6/7 通过；P0-1 已由 fix36 修复并真机验收全 PASS（2026-12-01 17:02：T1/T4c/T5 均 opened in Custom Tab、Via Custom Tab 形态、无 launch failed）。方法学：minis-open 直开 URL 不进 shouldOverrideUrlLoading，不能测交接链，只有真实链接点击是有效用例。",
       "owner": null
     }
   ],
