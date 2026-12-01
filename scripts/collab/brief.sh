@@ -30,12 +30,12 @@ v = d.get('version') or {}
 print("  版本     %s / %s" % (v.get('versionName','?'), v.get('versionCode','?')))
 a = d.get('latest_artifact') or {}
 if a:
-    print("  最新产物 %s" % a.get('path','?').split('/')[-1])
-    print("           md5=%s ci=%s" % (a.get('md5','?'), a.get('ci_run_id','?')))
+    print("  最新产物 %s" % str(a.get('file','?')).split('/')[-1])
+    print("           md5=%s ci=%s 真机验证=%s" % (a.get('md5','?'), a.get('ci_run','?'), a.get('verified_on_device','?')))
 ws = d.get('working_state') or {}
-if ws:
-    print("  工作状态 %s" % ws.get('summary', ws if isinstance(ws,str) else ''))
-nu = d.get('next_up') or []
+if ws.get('in_progress'): print("  进行中   %s" % ws['in_progress'])
+if ws.get('blocked'):    print("  阻塞     %s" % ws['blocked'])
+nu = ws.get('next_up') or d.get('next_up') or []
 if nu:
     print("  下一步:")
     for x in nu: print("    - %s" % x)
@@ -44,7 +44,7 @@ if ki:
     print("  已知问题:")
     for x in ki:
         if isinstance(x, dict):
-            print("    - [%s] %s" % (x.get('severity','?'), x.get('summary', x.get('id',''))))
+            print("    - [%s] %s %s" % (x.get('severity','?'), x.get('id',''), x.get('title','')))
         else:
             print("    - %s" % x)
 PY
