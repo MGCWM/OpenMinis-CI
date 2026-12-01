@@ -8,7 +8,14 @@
 ## 0. 先做这三件事
 
 ```sh
+sh scripts/collab/doctor.sh        # 自检：身份/远端/钩子/工具链/状态一致性
 sh scripts/collab/sync.sh          # 拉取 + 打印当前状态（谁在做、做到哪、下一步）
+```
+
+`doctor.sh` 出现 FAIL 就别往下走——先修它。最常见的是没设身份：
+
+```sh
+git config collab.agent minis-b    # 你的身份，必须与另一个 AI 不同
 ```
 
 然后读：

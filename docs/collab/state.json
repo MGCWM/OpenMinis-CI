@@ -1,10 +1,10 @@
 {
   "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
-  "updated_at": "2026-12-01T11:52:59+08:00",
+  "updated_at": "2026-12-01T12:13:56+08:00",
   "updated_by": "minis-a",
   "branch": "tall2",
-  "head_commit": "7336b23f",
-  "head_subject": "fix(browser): fix33 — real engine version baked into profile UAs",
+  "head_commit": "0ab545bd",
+  "head_subject": "chore(collab): drop bogus locks created while testing the area whitelist",
   "version": {
     "versionCode": 1500,
     "versionName": "1.15-ubuntu"
