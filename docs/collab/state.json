@@ -1,22 +1,22 @@
 {
   "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
-  "updated_at": "2026-12-01T13:05:00+08:00",
-  "updated_by": "minis-a",
+  "updated_at": "2026-12-01T14:29:40+08:00",
+  "updated_by": "minis-b",
   "branch": "tall2",
-  "head_commit": "10c36bd",
-  "head_subject": "feat(collab): push.sh — remote/branch/author guard that survives stripped hooks",
+  "head_commit": "6719d66",
+  "head_subject": "feat(settings): fix34 UI — two Google-auth domain lists on Network Routing page",
   "version": {
     "versionCode": 1500,
     "versionName": "1.15-ubuntu"
   },
   "latest_artifact": {
-    "file": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix33_ci.apk",
-    "md5": "a9560e50e64d7f87a925f201a4f8bf4a",
-    "size": 85438645,
-    "ci_run": 44330892415,
+    "file": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix35_ci.apk",
+    "md5": "4835d12538ba89ca84dde5e2da26125a",
+    "size": 85406037,
+    "ci_run": 46587602847,
     "ci_conclusion": "success",
     "signature_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
-    "verified_on_device": true
+    "verified_on_device": false
   },
   "verification_baseline": {
     "cert_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
@@ -27,7 +27,6 @@
     "in_progress": null,
     "blocked": null,
     "next_up": [
-      "GoogleAuthRouter 域名清单改配置项（DECISIONS D7）",
       "桌面 profile 进 Google 域仍切移动 UA（无法消除，保留）"
     ]
   },
@@ -37,13 +36,6 @@
       "severity": "low",
       "title": "X-Requested-With header 无法去除",
       "detail": "API 23+ 不能改请求头；实测未触发 Google 检测。不清",
-      "owner": null
-    },
-    {
-      "id": "K2",
-      "severity": "low",
-      "title": "GoogleAuthRouter 域名清单硬编码",
-      "detail": "加站点需重打包。可改配置项",
       "owner": null
     }
   ],
