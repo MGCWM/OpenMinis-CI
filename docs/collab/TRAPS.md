@@ -102,3 +102,16 @@ Subject: C=CN, O=MGCWM, OU=Personal, CN=MGCWM OpenMinis Android
 超长命令会被截断成占位符，工具调用直接失败。
 
 **规则**：>800 字的命令先 `file_write` 写脚本，再 `sh /tmp/x.sh` 执行。
+
+### 12. 同一个函数在不同调用点语义相反（2026-12，fix35）
+
+`GoogleAuthRouter.shouldRouteExternally()` 返回 true 时：
+
+- `BrowserUseManager:851`（agent）→ 借用入口代理，**返回 false，留在 WebView 内**
+- `WebViewHolder:148` / `MinisSkillsBrowserScreen:178`（用户浏览）→ **openInCustomTab，跳外部 Chrome**
+
+名字说的「externally」只对后一处成立。同一份域名清单驱动两种相反行为，
+把它做成配置项时用户无法只选其中一个。
+
+**规则**：改任何「路由/判断」类函数前，`rg -n '<函数名>'` 列出全部调用点，
+逐个读上下文确认返回值语义。名字不可信，调用点才可信。
