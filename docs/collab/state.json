@@ -16,7 +16,7 @@
     "size_bytes": 85404817,
     "built_from_commit": "7a13862",
     "ci_run": "46875368787",
-    "verified_on_device": false
+    "verified_on_device": true
   },
   "verification_baseline": {
     "cert_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
@@ -71,7 +71,6 @@
   },
   "in_progress": [],
   "next_up": [
-    "fix39 真机验: 跑 seq 1 20000 看结果末尾的落盘路径 + file_read 读回中间段; 普通命令无附带说明",
     "推荐清单下一项（cai 已批「按你推荐的」）: 后台任务（长命令异步 job + 完成通知），再下一项审计日志",
     "可选深测: 默认路由切非直连后验证 proxy borrow 真 arm/restore（需 cai 改路由设置）",
     "可选补测: mobile_chrome profile 点 Google 链接 1 次 + 多 tab 场景",
