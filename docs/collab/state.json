@@ -10,13 +10,13 @@
     "versionName": "1.15-ubuntu"
   },
   "latest_artifact": {
-    "file": "MinisUbuntu_1.15-ubuntu-fix40_ci.apk",
-    "host_path": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix40_ci.apk",
-    "md5": "d0672288c10c67d2fd8d3f1373a2a4e9",
-    "size_bytes": 85420497,
-    "built_from_commit": "c0dc68c",
-    "ci_run": "46889131090",
-    "verified_on_device": true
+    "file": "MinisUbuntu_1.15-ubuntu-fix41_ci.apk",
+    "host_path": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix41_ci.apk",
+    "md5": "be97e6cf271e853ea3d400d164ba02a9",
+    "size_bytes": 85414193,
+    "built_from_commit": "66a6998",
+    "ci_run": "46895448276",
+    "verified_on_device": false
   },
   "verification_baseline": {
     "cert_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
@@ -71,10 +71,11 @@
   },
   "in_progress": [],
   "next_up": [
-    "推荐清单下一项（cai 已批「按你推荐的」）: 审计日志（agent 操作可回看）",
+    "fix41 真机验: 会话内干几件事后 minis-audit show 对账 / list 与 --tool 过滤 / 前台回归",
     "可选深测: 默认路由切非直连后验证 proxy borrow 真 arm/restore（需 cai 改路由设置）",
     "可选补测: mobile_chrome profile 点 Google 链接 1 次 + 多 tab 场景",
     "可选: 完整登录（真实账号+密码+2FA）端到端验证",
-    "内置预览 minis://workspace/*.html 打不开（单独排；绕过=127.0.0.1 http.server）"
+    "内置预览 minis://workspace/*.html 打不开（单独排；绕过=127.0.0.1 http.server）",
+    "未排期独立项: 敏感动作分级确认 / app 内审计查看页 / preflight 拒绝留痕"
   ]
 }

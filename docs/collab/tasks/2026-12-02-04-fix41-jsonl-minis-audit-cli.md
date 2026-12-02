@@ -3,7 +3,7 @@
 - **日期**: 2026-12-02
 - **执行者**: minis-b
 - **起始提交**: 66a6998
-- **状态**: 进行中（待 CI + 真机验收）
+- **状态**: 已完成（CI 绿 + verify-apk PASS；待真机验收）
 
 ## 需求原文
 
@@ -29,12 +29,12 @@ minis-b 推荐清单第三项「审计日志（agent 干了什么可回看）」
 
 ## 怎么验证的
 
-- [ ] CI：（待填）
+- [x] CI：46895448276 绿（apk job success，含单测）
 - [ ] 真机（装 fix41 包后）：
   1. 在一个会话里让 agent 跑两三条命令、读/写一个文件，然后让它跑 `minis-audit show` → 应逐行列出刚才的工具调用（时间、工具、OK、耗时、命令/路径摘要），与实际操作对得上
   2. `minis-audit list` 能看到该会话及条数；`minis-audit show --tool shell_execute` 只出 shell 行
   3. 回归：普通对话、工具调用行为不变（审计是旁路，坏了也不该影响执行——可观察是否有异常报错）
-- [ ] 签名核验：（待 CI 产物；dex 标记从字符串常量选，如 `audit.jsonl` / `minis-audit`）
+- [x] 签名核验：verify-apk 全 PASS（audit.jsonl + minis-audit 均在 dex），md5 be97e6cf，证书 = 基线
 
 ## 对后续的影响
 
@@ -44,6 +44,6 @@ minis-b 推荐清单第三项「审计日志（agent 干了什么可回看）」
 
 ## 遗留 / 下一步
 
-- [ ] CI 绿后 verify-apk 三验 + 登记产物
+- [x] CI 绿后 verify-apk 三验 + 登记产物
 - [ ] 真机验收（见上 3 条）
 - [ ] 独立项（未排期）：敏感动作分级确认；app 内审计查看页；preflight 拒绝也留痕
