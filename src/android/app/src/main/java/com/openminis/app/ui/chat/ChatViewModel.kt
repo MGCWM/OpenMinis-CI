@@ -15647,6 +15647,24 @@ class ChatViewModel(
             val delaySec = args.optInt("delay", 0).coerceAtLeast(0)
             val toolTitle = args.optString("tool_title", "shell_execute")
 
+            // [fix40] Background shell jobs (sandbox/ShellJobRegistry):
+            // action=status/result/cancel manage jobs; background=true on a
+            // run hands the prepared command to the registry further below
+            // (after the bashism preparation, so a background command gets
+            // the same interpreter treatment as a foreground one).
+            val shellAction = args.optString("action", "run").lowercase()
+            val shellJobId = args.optString("job_id", "")
+            val runInBackground = args.optBoolean("background", false)
+            val ownerSessionId = realSessionId.ifEmpty { sessionId }
+            if (shellAction != "run") {
+                return handleShellJobAction(shellAction, shellJobId, ownerSessionId, toolTitle)
+            }
+            if (runInBackground && delaySec > 0) {
+                return ToolExecutionResult(
+                    "Error: 'delay' cannot be combined with background=true — a background job starts immediately by definition.",
+                    false, toolTitle = toolTitle)
+            }
+
             if (command.isBlank()) {
                 return ToolExecutionResult("Error: 'command' is required", false, toolTitle = toolTitle)
             }
@@ -15748,6 +15766,34 @@ class ChatViewModel(
             // the command (its execute() would also refuse, by the epoch).
             if (foregroundTools.isInterrupted(toolId) || ExecutionCoordinator.stoppedSince(dispatchSessionId, stopEpoch)) {
                 return stoppedBeforeStart(toolBlocks, toolId, toolTitle, "while preparing bash")
+            }
+            // [fix40] Background dispatch: the command is fully prepared
+            // (bashism-wrapped where needed) — hand it to the job registry
+            // and return at once. The registry runs it under its own session
+            // id and delivers the result back into this conversation as a
+            // callback message when it finishes. The foreground-only
+            // post-processing below (self-heal retry, env redaction,
+            // bash reminder) does not apply; the job's stored output is the
+            // coordinator's own result text.
+            if (runInBackground) {
+                val job = com.openminis.app.sandbox.ShellJobRegistry.start(
+                    ownerSessionId = ownerSessionId,
+                    fsSessionId = fsSessionId,
+                    title = toolTitle,
+                    command = command,
+                    timeoutMs = timeoutSec * 1000L,
+                ) ?: return ToolExecutionResult(
+                    "Error: too many background shell jobs are already running in this conversation " +
+                        "(max ${com.openminis.app.sandbox.ShellJobRegistry.MAX_RUNNING_PER_OWNER}). " +
+                        "Wait for one to finish, or cancel one with action=cancel.",
+                    false, toolTitle = toolTitle)
+                return ToolExecutionResult(
+                    "Background shell job started: job_id=${job.id}\n" +
+                        "The command is running in its own shell and this conversation is NOT blocked. " +
+                        "Its full output will arrive as a new message here when it finishes — end your turn " +
+                        "if you have nothing else to do, and do not poll in a loop. " +
+                        "shell_execute action=status/result/cancel with job_id=${job.id} checks, fetches or stops it.",
+                    true, toolTitle = toolTitle)
             }
             var result = ExecutionCoordinator.execute(
                 sessionId = dispatchSessionId,
@@ -15864,6 +15910,83 @@ class ChatViewModel(
             )
         } catch (e: Exception) {
             ToolExecutionResult("Error: ${e.message}", false)
+        }
+    }
+
+    /**
+     * [fix40] shell_execute action=status/result/cancel — management calls
+     * for background jobs started with background=true. Scoped to the
+     * calling conversation: a job is only visible to the session that
+     * started it. Runs no shell itself, so it needs none of
+     * executeShellCommand's preparation.
+     */
+    private fun handleShellJobAction(
+        action: String,
+        jobId: String,
+        ownerSessionId: String,
+        toolTitle: String,
+    ): ToolExecutionResult {
+        val registry = com.openminis.app.sandbox.ShellJobRegistry
+        fun owned(id: String) = registry.job(id)?.takeIf { it.ownerSessionId == ownerSessionId }
+        fun notFound(id: String) = ToolExecutionResult(
+            "Error: no background shell job '$id' in this conversation. " +
+                "Job ids are per-conversation and do not survive an app restart; " +
+                "use action=status without job_id to list this conversation's jobs.",
+            false, toolTitle = toolTitle)
+        return when (action) {
+            "status" -> {
+                if (jobId.isNotBlank()) {
+                    val job = owned(jobId) ?: return notFound(jobId)
+                    ToolExecutionResult(registry.describe(job), true, toolTitle = toolTitle)
+                } else {
+                    val list = registry.jobsFor(ownerSessionId)
+                    if (list.isEmpty()) {
+                        ToolExecutionResult("No background shell jobs in this conversation.", true, toolTitle = toolTitle)
+                    } else {
+                        ToolExecutionResult(
+                            "Background shell jobs in this conversation:\n" +
+                                list.joinToString("\n") { registry.describe(it) },
+                            true, toolTitle = toolTitle)
+                    }
+                }
+            }
+            "result" -> {
+                if (jobId.isBlank()) {
+                    return ToolExecutionResult("Error: action=result requires job_id.", false, toolTitle = toolTitle)
+                }
+                val job = owned(jobId) ?: return notFound(jobId)
+                if (job.state == com.openminis.app.sandbox.ShellJobRegistry.State.RUNNING) {
+                    ToolExecutionResult(
+                        "Job ${job.id} is still running (${registry.formatElapsed(job.elapsedMs)} elapsed). " +
+                            "Its output arrives as a callback message when it finishes.",
+                        true, toolTitle = toolTitle)
+                } else {
+                    ToolExecutionResult(
+                        "job_id: ${job.id}\nstate: ${job.state}\nexit code: ${job.exitCode ?: "?"}\n" +
+                            "elapsed: ${registry.formatElapsed(job.elapsedMs)}\ncommand: ${job.command}\n\n" +
+                            (job.output ?: "(no output)"),
+                        job.state == com.openminis.app.sandbox.ShellJobRegistry.State.DONE,
+                        toolTitle = toolTitle)
+                }
+            }
+            "cancel" -> {
+                if (jobId.isBlank()) {
+                    return ToolExecutionResult("Error: action=cancel requires job_id.", false, toolTitle = toolTitle)
+                }
+                val job = owned(jobId) ?: return notFound(jobId)
+                if (job.state != com.openminis.app.sandbox.ShellJobRegistry.State.RUNNING) {
+                    ToolExecutionResult("Job ${job.id} already finished (${job.state}).", true, toolTitle = toolTitle)
+                } else {
+                    registry.cancel(job.id)
+                    ToolExecutionResult(
+                        "Cancellation requested for job ${job.id} — its shell is being killed. " +
+                            "The final state arrives as a callback message.",
+                        true, toolTitle = toolTitle)
+                }
+            }
+            else -> ToolExecutionResult(
+                "Error: unknown action '$action' (use run/status/result/cancel).",
+                false, toolTitle = toolTitle)
         }
     }
 

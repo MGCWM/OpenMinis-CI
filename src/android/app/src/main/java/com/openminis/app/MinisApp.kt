@@ -581,6 +581,27 @@ class MinisApp : Application(), ImageLoaderFactory {
                 }
             }
         }
+        // [fix40] Same delivery path for background shell jobs: when a
+        // shell_execute(background=true) job finishes, its result reaches the
+        // owning conversation as a programmatic prompt. A session that no
+        // longer exists gets nothing.
+        com.openminis.app.sandbox.ShellJobRegistry.completionDispatcher = { sessionId, text ->
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                runCatching {
+                    if (chatRepository.getSession(sessionId) == null) {
+                        com.openminis.app.logging.AppLogger.warning("ShellJobRegistry", "completion dropped — session ${sessionId.take(8)} no longer exists")
+                        return@launch
+                    }
+                    val r = com.openminis.app.debug.HeadlessChatRunner.prompt(
+                        context = this@MinisApp, sessionId = sessionId, text = text,
+                        attachments = emptyList(), thinkingLevel = null, wait = false, timeoutMs = 0L,
+                    )
+                    com.openminis.app.logging.AppLogger.info("ShellJobRegistry", "completion → session ${sessionId.take(8)} outcome=${r.status}")
+                }.onFailure {
+                    com.openminis.app.logging.AppLogger.warning("ShellJobRegistry", "completion delivery failed: ${it.message}")
+                }
+            }
+        }
         com.openminis.app.agent.jobs.AgentCallbackLabels.install(this)
         providerRepository = ProviderRepository(this)
         // [T-provider-quota] Upstream balance / quota cache; refreshes only while

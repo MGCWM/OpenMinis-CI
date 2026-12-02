@@ -120,17 +120,22 @@ object AgentTools {
         description = "Execute a command in an isolated Linux process (Ubuntu 24.04 arm64 via PRoot). " +
             "The command runs via /bin/sh -c with stdout and stderr merged. " +
             "Each invocation spawns a fresh process — there is no shared terminal session. " +
-            "Default timeout is 15 minutes.",
+            "Default timeout is 15 minutes. " +
+            // [fix40] Background jobs: action/background/job_id below.
+            "For a command that runs long (builds, downloads, installs) pass background=true: the call returns at once with a job_id, the command keeps running in its own shell, and its full result arrives later as a NEW MESSAGE in this conversation when it finishes — end your turn instead of waiting, and do not poll in a loop. Manage jobs with action=status (list, or one job with job_id), action=result (fetch a finished job's full output) and action=cancel. Job ids live in memory only and do not survive an app restart.",
         parameters = mapOf(
             "tool_title" to AgentToolParam("string", "A concise 5-10 word summary of what this tool call does, shown to the user (e.g. 'Install Python data analysis packages', 'List files in home directory'). Use the same language as the user."),
-            "command" to AgentToolParam("string", "The shell command to execute. Supports multi-line commands directly — no special escaping needed. There is no app-side length cap on the command. For a very long script, writing it to a file with file_write and running the file is still easier to re-run and edit — and safer, because the call itself is model output: a response cut off mid-argument by the output-token limit can be refused rather than run."),
+            "command" to AgentToolParam("string", "The shell command to execute (action=run only). Supports multi-line commands directly — no special escaping needed. There is no app-side length cap on the command. For a very long script, writing it to a file with file_write and running the file is still easier to re-run and edit — and safer, because the call itself is model output: a response cut off mid-argument by the output-token limit can be refused rather than run."),
+            "background" to AgentToolParam("boolean", "action=run only. true: run the command as a background job and return immediately with a job_id (see the tool description). The job gets its own shell, so it neither blocks this conversation nor is killed by its Stop button. Cannot be combined with delay."),
+            "action" to AgentToolParam("string", "\"run\" (default): execute `command`. \"status\": list this conversation's background jobs, or describe one when job_id is given. \"result\": fetch a finished job's full output. \"cancel\": kill a running job's shell.", enumValues = listOf("run", "status", "result", "cancel")),
+            "job_id" to AgentToolParam("string", "action=status/result/cancel: the job_id a background=true call returned."),
             // [T-android-parity-fixes] State the ceiling. It used to say only "use
             // a larger value" while values above 900 were silently cut to 900.
             "timeout" to AgentToolParam("integer", "Timeout in seconds (default: 900, maximum: 3600 — larger values are capped at 3600). Use a larger value for long-running commands like package installs."),
             "delay" to AgentToolParam("integer", "Delay in seconds before execution begins. The tool blocks the agent flow during this wait WITHOUT occupying the shell, so other concurrent tasks can use it. Use this instead of sleep commands to avoid resource contention."),
         ),
-        required = listOf("tool_title", "command"),
-        propertyOrdering = listOf("tool_title", "command", "timeout", "delay"),
+        required = listOf("tool_title"),
+        propertyOrdering = listOf("tool_title", "action", "command", "background", "job_id", "timeout", "delay"),
     )
 
     // Aligned with iOS AIChatViewModel.swift browser_use definition
