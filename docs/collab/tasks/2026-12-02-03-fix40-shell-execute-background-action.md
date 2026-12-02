@@ -3,7 +3,7 @@
 - **日期**: 2026-12-02
 - **执行者**: minis-b
 - **起始提交**: c0dc68c
-- **状态**: 进行中（待 CI + 真机验收）
+- **状态**: 已完成（CI 绿 + verify-apk PASS；待真机验收）
 
 ## 需求原文
 
@@ -27,12 +27,12 @@ minis-b 推荐清单第二项「后台任务（长命令异步跑 + 完成通知
 
 ## 怎么验证的
 
-- [ ] CI：（待填）
+- [x] CI：46889131090 绿（apk job success，含单测）
 - [ ] 真机（装 fix40 包后，在任意会话里让 agent）：
   1. 跑 `sleep 60 && echo done` 且 background=true → 应立即返回 job_id、回合不阻塞；约 1 分钟后会话里自动出现 `[Background shell job finished]` 消息（exit 0、output 含 done）
   2. 再起一个 `sleep 300` 的后台 job，action=status 能看到 RUNNING；action=cancel 后收到 cancelled 回调；会话里同时跑普通前台命令不受影响
   3. 前台命令照常（回归）：普通 shell_execute 输出、超时、Stop 行为不变
-- [ ] 签名核验：（待 CI 产物）
+- [x] 签名核验：verify-apk 全 PASS（符号用真实字符串 shelljob- 与 "Background shell job started"——本轮代码里没有 [fix40] 字面日志串，教训已记入卡）md5 d0672288，证书 = 基线
 
 ## 对后续的影响
 
@@ -42,6 +42,6 @@ minis-b 推荐清单第二项「后台任务（长命令异步跑 + 完成通知
 
 ## 遗留 / 下一步
 
-- [ ] CI 绿后 verify-apk 三验 + 登记产物
+- [x] CI 绿后 verify-apk 三验 + 登记产物
 - [ ] 真机验收（见上 3 条）
 - [ ] 推荐清单第三项：审计日志（agent 操作可回看）
