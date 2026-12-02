@@ -83,7 +83,9 @@ object TerminalSanitizer {
     /**
      * Truncate output if it exceeds maxChars, keeping head and tail.
      */
-    fun truncateIfNeeded(output: String, maxChars: Int = 50_000): String {
+    const val TRUNCATE_MAX_CHARS = 50_000
+
+    fun truncateIfNeeded(output: String, maxChars: Int = TRUNCATE_MAX_CHARS): String {
         if (output.length <= maxChars) return output
 
         val keepEach = maxChars / 2

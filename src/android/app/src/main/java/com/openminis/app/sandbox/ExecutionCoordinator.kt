@@ -154,13 +154,53 @@ object ExecutionCoordinator {
         }
         val durationMs = System.currentTimeMillis() - startTime
         val sanitized = TerminalSanitizer.sanitize(rawOutput)
-        val truncated = TerminalSanitizer.truncateIfNeeded(sanitized)
+        val truncated = withOverflowSpill(sessionId, fsSessionId, sanitized)
         val output = if (exitCode != 0 && exitCode != 124) {
             ShellExitCode.ensureSuffix(truncated, exitCode)
         } else {
             truncated
         }
         return CommandResult(output = output, exitCode = exitCode, durationMs = durationMs)
+    }
+
+    /**
+     * [fix39] Truncate for the model AND keep the whole thing: when the
+     * sanitized output exceeds the model-facing cap, the full text is
+     * spilled to the session workspace and the returned string says where.
+     * Before this, the omitted middle of a >50k output existed nowhere —
+     * the agent had to re-run the command (or guess), and the interesting
+     * lines (a stack trace, the one failing test) are exactly what the
+     * head+tail cut throws away.
+     */
+    private fun withOverflowSpill(sessionId: String, fsSessionId: String?, sanitized: String): String {
+        val truncated = TerminalSanitizer.truncateIfNeeded(sanitized)
+        if (sanitized.length <= TerminalSanitizer.TRUNCATE_MAX_CHARS) return truncated
+        val guestPath = try {
+            val dir = PRootKernel.resolveSessionHostPath(
+                fsSessionId ?: sessionId, "/var/minis/workspace", appContext,
+            ) ?: PRootKernel.resolveHostPath("/var/minis/workspace")
+            if (dir == null) {
+                null
+            } else {
+                if (!dir.isDirectory) dir.mkdirs()
+                val name = "shell-output-${System.currentTimeMillis()}.txt"
+                if (dir.isDirectory) {
+                    File(dir, name).writeText(sanitized, Charsets.UTF_8)
+                    "/var/minis/workspace/$name"
+                } else {
+                    null
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "[fix39] overflow spill failed: ${t.message}")
+            null
+        }
+        return if (guestPath != null) {
+            truncated + "\n\n[full output: ${sanitized.length} chars saved to $guestPath — " +
+                "use file_read to read the omitted middle]"
+        } else {
+            truncated
+        }
     }
 
     private lateinit var appContext: Context
@@ -466,7 +506,7 @@ object ExecutionCoordinator {
 
             val durationMs = System.currentTimeMillis() - startTime
             val sanitized = TerminalSanitizer.sanitize(rawOutput)
-            val truncated = TerminalSanitizer.truncateIfNeeded(sanitized)
+            val truncated = withOverflowSpill(sessionId, fsSessionId, sanitized)
             val output = if (exitCode != 0 && exitCode != 124) {
                 ShellExitCode.ensureSuffix(truncated, exitCode)
             } else {

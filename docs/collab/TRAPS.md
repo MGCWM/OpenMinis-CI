@@ -97,11 +97,11 @@ Subject: C=CN, O=MGCWM, OU=Personal, CN=MGCWM OpenMinis Android
 
 ---
 
-## 11. `shell_execute` 单条命令上限 1000 字符（工具限制）
+## 11. `shell_execute` 命令长度：没有硬上限，别自己吓自己（2026-12 fix39 复核）
 
-超长命令会被截断成占位符，工具调用直接失败。
+旧说法「单条命令上限 1000 字符、超长会被截断成占位符」在执行路径里**不存在**：`executeShellCommand → ExecutionCoordinator → PersistentShell` 全程没有长度检查，命令走 stdin（一次性进程走 argv，上限 ~128KB）。1000 字只是工具说明里的劝导，它的真实来源是**传输截断**：命令本身是模型输出，响应被 output-token 上限切断时参数 JSON 不完整，会被 ToolJsonRepair 修复或（对 file_write/file_edit）直接拒绝——那是「流被切断」，不是「命令太长被 app 拒」。
 
-**规则**：>800 字的命令先 `file_write` 写脚本，再 `sh /tmp/x.sh` 执行。
+**规则**：普通长命令直接发没问题；脚本特别长时仍建议 `file_write` 落文件再跑——为了好重跑、好修改，也为了少占输出 token，不是怕被拒。
 
 ### 12. 同一个函数在不同调用点语义相反（2026-12，fix35）
 
