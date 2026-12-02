@@ -802,6 +802,14 @@ class MinisApp : Application(), ImageLoaderFactory {
             com.openminis.app.sandbox.offload.ConfigOffloadHandler(),
         )
         NativeOffloadServer.register("minis-browser-use", BrowserUseOffloadHandler(this))
+        // [fix41] Audit log: AuditRecorder writes one JSONL line per tool
+        // execution under filesDir/minis-sessions/<id>/ (host-side, not
+        // guest-mounted); minis-audit is the read-only CLI over it.
+        com.openminis.app.agent.AuditRecorder.install(filesDir)
+        NativeOffloadServer.register(
+            "minis-audit",
+            com.openminis.app.sandbox.offload.AuditOffloadHandler(this),
+        )
         // T188: minis-sessions-cli — agent-side query of chat history.
         // Registers next to the other minis-* tools so PRootKernel.
         // installHandlerStubs() picks it up on the next rootfs boot

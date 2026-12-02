@@ -14377,7 +14377,11 @@ class ChatViewModel(
         // bridge, which is now where checkPermission runs.
         val toolTitle = try { JSONObject(argsJson).optString("tool_title", name) } catch (_: Exception) { name }
 
-        return when (name) {
+        // [fix41] Audit: time the dispatch and record at the single exit
+        // below, so every tool that runs through this funnel lands in the
+        // session's audit log exactly once (agent/AuditRecorder).
+        val auditStartMs = System.currentTimeMillis()
+        val result = when (name) {
             FileReadTool.NAME -> {
                 val result = FileReadTool.execute(argsJson, fsSessionId, context)
                 // Record skill usage when SKILL.md under /var/minis/skills/<id>/ is read.
@@ -14518,6 +14522,15 @@ class ChatViewModel(
                 )
             else -> ToolExecutionResult("Unknown tool: $name", false)
         }
+        com.openminis.app.agent.AuditRecorder.record(
+            sessionId = realSessionId.ifEmpty { sessionId },
+            tool = name,
+            title = toolTitle,
+            argsJson = argsJson,
+            success = result.success,
+            durationMs = System.currentTimeMillis() - auditStartMs,
+        )
+        return result
     }
 
     /**
