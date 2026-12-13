@@ -1,22 +1,23 @@
 {
   "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
-  "updated_at": "2026-12-01T12:28:35+00:00",
+  "updated_at": "2026-12-13T20:32:58+08:00",
   "updated_by": "minis-b",
   "branch": "tall2",
-  "head_commit": "6719d66",
-  "head_subject": "feat(settings): fix34 UI — two Google-auth domain lists on Network Routing page",
+  "head_commit": "776c01f",
+  "head_subject": "fix(merge): adapt rootfs info section + soul load to 1.16 APIs",
   "version": {
-    "versionCode": 1500,
-    "versionName": "1.15-ubuntu"
+    "versionCode": 1600,
+    "versionName": "1.16-ubuntu"
   },
   "latest_artifact": {
-    "file": "MinisUbuntu_1.15-ubuntu-fix41_ci.apk",
-    "host_path": "/var/minis/attachments/MinisUbuntu_1.15-ubuntu-fix41_ci.apk",
-    "md5": "be97e6cf271e853ea3d400d164ba02a9",
-    "size_bytes": 85414193,
-    "built_from_commit": "66a6998",
-    "ci_run": "46895448276",
-    "verified_on_device": true
+    "file": "MinisUbuntu_1.16-ubuntu_ci.apk",
+    "md5": "8ab9a1c7c1c1de49b3e8d38073f68bf2",
+    "size_bytes": 89215456,
+    "built_from_commit": "776c01f",
+    "ci_run": 49107444503,
+    "verified_on_device": false,
+    "ci_conclusion": "success",
+    "signature_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5"
   },
   "verification_baseline": {
     "cert_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5",
@@ -24,7 +25,7 @@
     "note": "openssl 验证过的真实证书；subject=CN=MGCWM OpenMinis Android。67740d38 是手写解析算错的假指纹"
   },
   "working_state": {
-    "in_progress": null,
+    "in_progress": "上游 1.16 合并完成（1.16-ubuntu/1600），APK 已交付 cai 待真机回归",
     "blocked": null,
     "next_up": [
       "可选深测: 默认路由切非直连后验证 proxy borrow 真 arm/restore（需 cai 改路由设置）",
