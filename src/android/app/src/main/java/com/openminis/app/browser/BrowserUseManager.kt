@@ -2025,7 +2025,6 @@ class BrowserUseManager(
         val cssScrollHeight = evaluateJavascript("document.documentElement.scrollHeight").let {
             it.trim().toIntOrNull() ?: 0
         }
-        }
         val density = webView.resources.displayMetrics.density
         val scrollHeightPx = if (cssScrollHeight > 0) {
             (cssScrollHeight * density).toInt()
