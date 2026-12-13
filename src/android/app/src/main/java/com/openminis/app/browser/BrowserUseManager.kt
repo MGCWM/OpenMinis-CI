@@ -179,6 +179,11 @@ class BrowserUseManager(
                 // is composed, so Chrome/<major> in the UA matches the
                 // Sec-CH-UA client hints the same WebView sends.
                 UserAgentProfile.initFromWebView(webView.context)
+                // [FIX-261108-06 Android] Explicit, not the default: media
+                // needs a real user gesture. The agent's clicks are page JS,
+                // not gestures; the headless media script (see
+                // HeadlessMediaScript) covers a tab nobody is looking at.
+                mediaPlaybackRequiresUserGesture = true
                 val ua = customUA ?: profile.userAgentString
                 if (ua != null) userAgentString = ua
             }
@@ -529,6 +534,89 @@ class BrowserUseManager(
     /** Callback for window.open / target="_blank" — TabPool hooks this. */
     var onNewWindow: ((Message) -> Unit)? = null
 
+    // ── Headless media  [FIX-261108-06 Android] ─────────────────────────────
+    // An agent tab nobody is looking at plays no media. "Looking" = the
+    // WebView is shown by the browser UI (sheet or full screen) and the app
+    // is resumed; BrowserWebView reports it through [addWatcher] /
+    // [removeWatcher]. Main thread only.
+
+    /** Per-tab secret for `__minisMediaSet`, so a page cannot lift the block. */
+    private val mediaToken: String = java.util.UUID.randomUUID().toString()
+    private var watchers = 0
+    private var mediaScriptHandler: androidx.webkit.ScriptHandler? = null
+
+    /** True while at least one visible host shows this tab. */
+    val isUserWatching: Boolean get() = watchers > 0
+
+    /** A visible host started showing this tab. */
+    fun addWatcher() {
+        watchers++
+        if (watchers == 1) applyMediaState("watched")
+    }
+
+    /** A visible host stopped showing this tab (also on app pause / dispose). */
+    fun removeWatcher() {
+        if (watchers == 0) return
+        watchers--
+        if (watchers == 0) applyMediaState("unwatched")
+    }
+
+    /**
+     * Re-registers the document-start script with the current state (so the
+     * next page starts in it) and switches the page that is loaded now.
+     */
+    private fun applyMediaState(reason: String) {
+        val headless = watchers == 0
+        installMediaScript(headless)
+        webView.evaluateJavascript(HeadlessMediaScript.setHeadless(mediaToken, headless), null)
+        Log.i(TAG, "[media] headless=$headless reason=$reason")
+    }
+
+    private fun installMediaScript(headless: Boolean) {
+        if (!androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            return
+        }
+        mediaScriptHandler?.remove()
+        mediaScriptHandler = try {
+            androidx.webkit.WebViewCompat.addDocumentStartJavaScript(
+                webView,
+                HeadlessMediaScript.script(mediaToken, headless),
+                setOf("*"),
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "[media] document-start script unavailable: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * [FIX-261122-ANDROID-FETCH] On minis pages only: absolute minis:// URLs
+     * given to fetch/XHR/Worker go to the synthetic origin. Relative URLs do
+     * not need it; without document-start support it is simply absent.
+     */
+    private fun installMinisWebShim() {
+        if (!androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) return
+        try {
+            androidx.webkit.WebViewCompat.addDocumentStartJavaScript(
+                webView, MinisWebOrigin.FETCH_SHIM, MinisWebOrigin.SHIM_ORIGIN_RULES,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "minis web shim unavailable: ${e.message}")
+        }
+    }
+
+    /**
+     * Without document-start scripts (old WebView) the script goes in once the
+     * page starts and again when it finishes; the install guard makes the
+     * second run a no-op apart from re-applying the state.
+     */
+    private fun injectMediaScriptLate(view: WebView) {
+        if (mediaScriptHandler != null) return
+        val headless = watchers == 0
+        view.evaluateJavascript(HeadlessMediaScript.script(mediaToken, headless), null)
+        view.evaluateJavascript(HeadlessMediaScript.setHeadless(mediaToken, headless), null)
+    }
+
     /** Callback for window.close — TabPool hooks this. */
     var onCloseWindow: (() -> Unit)? = null
 
@@ -562,6 +650,14 @@ class BrowserUseManager(
 
     /** Deferred for awaiting navigation completion. */
     private var navigationDeferred: CompletableDeferred<Unit>? = null
+
+    /**
+     * [FIX-261114-23] The navigation `navigate()` is waiting for has reached
+     * the page: its first content was committed (onPageCommitVisible) or it
+     * finished. Decides what a timeout does - see [BrowserNavigationTimeoutRule].
+     * Main thread only.
+     */
+    private var navigationCommitted = false
 
     /** Screenshots directory. */
     private val screenshotsDir: File by lazy {
@@ -625,6 +721,8 @@ class BrowserUseManager(
         setupWebViewClient()
         setupWebChromeClient()
         installEarlyScripts()
+        installMediaScript(headless = true)
+        installMinisWebShim()
         // Intercept page-triggered downloads (Content-Disposition attachment,
         // <a download>, unrenderable MIME types). Without a listener, WebView
         // silently drops these — the user taps "download" and nothing happens.
@@ -830,6 +928,16 @@ class BrowserUseManager(
                 // Any non-Google navigation means the auth dance is over
                 // (either finished or abandoned): hand the proxy back.
                 WebViewNetworkProxy.endGoogleAuthOverride(borrowToken)
+                // [FIX-261122-ANDROID-FETCH] A page's own link, location.href or
+                // form to a minis:// page loads it on its synthetic origin. It
+                // used to fall through to the handler below and be dropped as
+                // an unknown scheme.
+                if (request.isForMainFrame && request.url?.scheme.equals("minis", ignoreCase = true)) {
+                    MinisWebOrigin.toWeb(urlStr ?: "")?.let { web ->
+                        view.loadUrl(web)
+                        return true
+                    }
+                }
                 // T134: route intent://, market://, tel:, mailto:, … out
                 // of the WebView so they reach the matching app instead of
                 // surfacing as ERR_UNKNOWN_URL_SCHEME.
@@ -879,9 +987,20 @@ class BrowserUseManager(
                 onPageChanged?.invoke(url)
             }
 
+            override fun onPageCommitVisible(view: WebView, url: String?) {
+                // [FIX-261114-23] The new page has content: from here a slow
+                // load is slow sub-resources, not a navigation going nowhere.
+                navigationCommitted = true
+            }
+
             override fun onPageFinished(view: WebView, url: String?) {
+                navigationCommitted = true
+                injectMediaScriptLate(view)
                 _isLoading.value = false
-                _currentURL.value = url ?: ""
+                // [FIX-261122-ANDROID-FETCH] A synthetic origin is shown as
+                // the minis:// URL it stands for, here and in the history.
+                val shownUrl = MinisWebOrigin.display(url) ?: ""
+                _currentURL.value = shownUrl
                 _pageTitle.value = view.title ?: ""
                 // [T-android-browser-origin-overrides-2026-10] Keep the saved-tab
                 // set fresh; the override applier is a per-origin no-op here.
@@ -906,7 +1025,7 @@ class BrowserUseManager(
                 navigationDeferred?.complete(Unit)
                 navigationDeferred = null
                 // Record in browser history
-                val histUrl = url ?: ""
+                val histUrl = shownUrl
                 val histTitle = view.title ?: ""
                 if (histUrl.isNotEmpty() && histUrl != "about:blank") {
                     BrowserHistoryStore.getInstance(view.context).record(histUrl, histTitle)
@@ -955,65 +1074,81 @@ class BrowserUseManager(
                         }
                     }
                 }
-                if (url.scheme != "minis") {
-                    // [T-android-browser-observability] Record the request trail
-                    // (never bodies); data:/blob: are noise.
-                    if (url.scheme != "data" && url.scheme != "blob") {
-                        appendLog(
-                            networkLog,
-                            "${request.method} $url" + if (request.isForMainFrame) " [main]" else "",
-                        )
-                    }
-                    return null
+                val scheme = url.scheme?.lowercase()
+                if (scheme == "minis") return interceptMinisURL(url)
+                // [FIX-261122-ANDROID-FETCH] The synthetic https origin of a
+                // minis:// page. Answered here for every request on that
+                // domain - never null, so nothing on it reaches the network.
+                if ((scheme == "https" || scheme == "http") && MinisWebOrigin.isWebHost(url.host)) {
+                    return interceptMinisWebRequest(request, url)
                 }
-                return interceptMinisURL(url)
+                if (request.isForMainFrame) mainFrameIsMinisWeb = false
+                // [T-android-browser-observability] Record the request trail
+                // (never bodies); data:/blob: are noise.
+                if (scheme != "data" && scheme != "blob") {
+                    appendLog(
+                        networkLog,
+                        "${request.method} $url" + if (request.isForMainFrame) " [main]" else "",
+                    )
+                }
+                return null
             }
         }
     }
 
-    /** Resolve minis:// URLs to local workspace files. */
-    private fun interceptMinisURL(uri: android.net.Uri): android.webkit.WebResourceResponse? {
+    /**
+     * [FIX-261122-ANDROID-FETCH] True while this tab's top-level page is on the
+     * synthetic minis origin. Set from the main-frame request, which always
+     * precedes the new document's sub-resources. A website (or an iframe it
+     * embeds) is refused the workspace files: they are served only to a minis
+     * page, and to a main-frame navigation that makes the tab one.
+     */
+    @Volatile
+    private var mainFrameIsMinisWeb = false
+
+    private fun interceptMinisWebRequest(
+        request: WebResourceRequest,
+        url: android.net.Uri,
+    ): android.webkit.WebResourceResponse {
+        fun plain(code: Int, reason: String) = android.webkit.WebResourceResponse(
+            "text/plain", "UTF-8", code, reason, MinisResourceResponse.headers, reason.byteInputStream(),
+        )
+        if (request.isForMainFrame) {
+            mainFrameIsMinisWeb = true
+        } else if (!mainFrameIsMinisWeb) {
+            Log.w(TAG, "minis web: refused ${url.host}${url.path} for a non-minis page")
+            return plain(403, "Forbidden")
+        }
+        val method = request.method?.uppercase() ?: "GET"
+        if (method != "GET" && method != "HEAD") return plain(405, "Method Not Allowed")
+        val minis = MinisWebOrigin.toMinis(url.toString())?.let { android.net.Uri.parse(it) }
+            ?: return plain(404, "Not Found")
+        val cors = MinisWebOrigin.corsOrigin(
+            request.requestHeaders?.entries?.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value,
+        )
+        return interceptMinisURL(minis, web = true, corsOrigin = cors) ?: plain(500, "Internal Error")
+    }
+
+    /**
+     * Resolve minis:// URLs to local workspace files. [web] marks a request on
+     * the synthetic https origin: it gets CORS only for [corsOrigin] (another
+     * minis origin) instead of the minis:// scheme's `*`.
+     */
+    private fun interceptMinisURL(
+        uri: android.net.Uri,
+        web: Boolean = false,
+        corsOrigin: String? = null,
+    ): android.webkit.WebResourceResponse? {
         try {
-            // minis://workspace/foo.html → /var/minis/workspace/foo.html, then
-            // resolve to the host file via PRoot bind mounts (per-session
-            // workspace lives under filesDir/minis-sessions/<sid>/workspace/).
             val host = uri.host ?: return null
             val path = uri.path ?: ""
-            val linuxPath = "/var/minis/$host$path"
-
-            // [T-android-minis-url-session-scope] Resolve against THIS session
-            // first, and only then fall back to the global bind-mount map.
-            //
-            // `workspace`, `attachments`, `offloads` and `browser` live under
-            // `minis-sessions/<sid>/`, but the global map only gains a
-            // `/var/minis/workspace` entry while some session's PRoot shell is
-            // running — and it is last-writer-wins across sessions. So the old
-            // global-only lookup failed in two ordinary situations: the shell
-            // had exited (path fell through to the rootfs copy of
-            // /var/minis/workspace, which is empty), or another session had
-            // booted more recently and the mount pointed at ITS workspace.
-            //
-            // Measured on a GEM-W09: `minis://workspace/jump-jump.html` 404'd
-            // while the file sat intact at 5969 bytes in
-            // minis-sessions/145d6883…/workspace/. The rootfs directory the
-            // resolver actually reached contained nothing but `.` and `..`.
-            // That is also why the failure looked intermittent and looked like
-            // it depended on subdirectory depth — it depends on neither, only
-            // on whether the global mount happens to point at the right
-            // session at that moment.
-            val sessionId = sessionIdProvider()
-            val ctx = appContext
-            val localFile = if (sessionId != null && ctx != null) {
-                com.openminis.app.sandbox.PRootKernel
-                    .resolveSessionHostPath(sessionId, linuxPath, ctx)
-                    ?.takeIf { it.isFile }
-                    ?: com.openminis.app.sandbox.PRootKernel.resolveHostPath(linuxPath)
-            } else {
-                com.openminis.app.sandbox.PRootKernel.resolveHostPath(linuxPath)
-            }
-            if (localFile == null || !localFile.exists() || !localFile.isFile) {
+            val localFile = resolveMinisFile(uri)
+            // [INV-261121-BROWSER-CACHE-ANDROID] Every response, the 404
+            // included, carries no-store headers: without them Chromium's
+            // renderer memory cache kept serving the first CSS/JS it saw.
+            if (localFile == null) {
                 return android.webkit.WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
-                    emptyMap(), "File not found: $host$path".byteInputStream())
+                    MinisResourceResponse.headers, "File not found: $host$path".byteInputStream())
             }
             val mimeType = guessMimeType(localFile.name)
             // For HTML mainframe responses, inject a `<meta viewport>` matching
@@ -1026,13 +1161,64 @@ class BrowserUseManager(
             } else {
                 localFile.inputStream()
             }
+            val cors = when {
+                !web -> mapOf("Access-Control-Allow-Origin" to "*")
+                corsOrigin != null -> mapOf("Access-Control-Allow-Origin" to corsOrigin, "Vary" to "Origin")
+                else -> emptyMap()
+            }
             return android.webkit.WebResourceResponse(mimeType, "UTF-8", 200, "OK",
-                mapOf("Access-Control-Allow-Origin" to "*"),
+                MinisResourceResponse.headers(cors),
                 stream)
         } catch (e: Exception) {
             Log.w(TAG, "minis:// intercept error: ${e.message}")
             return null
         }
+    }
+
+    /** The host file a minis:// URL names, or null when there is none. */
+    private fun resolveMinisFile(uri: android.net.Uri): java.io.File? {
+        // minis://workspace/foo.html → /var/minis/workspace/foo.html, then
+        // resolve to the host file via PRoot bind mounts (per-session
+        // workspace lives under filesDir/minis-sessions/<sid>/workspace/).
+        val host = uri.host ?: return null
+        val path = uri.path ?: ""
+        // [FIX-261122-ANDROID-FETCH] uri.path is decoded, so `%2F..%2F` comes
+        // back as real `/../` segments. Refuse them instead of walking out of
+        // the session directory.
+        if (!MinisWebOrigin.isSafePath(path) || !MinisWebOrigin.isSafePath(host)) return null
+        val linuxPath = "/var/minis/$host$path"
+
+        // [T-android-minis-url-session-scope] Resolve against THIS session
+        // first, and only then fall back to the global bind-mount map.
+        //
+        // `workspace`, `attachments`, `offloads` and `browser` live under
+        // `minis-sessions/<sid>/`, but the global map only gains a
+        // `/var/minis/workspace` entry while some session's PRoot shell is
+        // running — and it is last-writer-wins across sessions. So the old
+        // global-only lookup failed in two ordinary situations: the shell
+        // had exited (path fell through to the rootfs copy of
+        // /var/minis/workspace, which is empty), or another session had
+        // booted more recently and the mount pointed at ITS workspace.
+        //
+        // Measured on a GEM-W09: `minis://workspace/jump-jump.html` 404'd
+        // while the file sat intact at 5969 bytes in
+        // minis-sessions/145d6883…/workspace/. The rootfs directory the
+        // resolver actually reached contained nothing but `.` and `..`.
+        // That is also why the failure looked intermittent and looked like
+        // it depended on subdirectory depth — it depends on neither, only
+        // on whether the global mount happens to point at the right
+        // session at that moment.
+        val sessionId = sessionIdProvider()
+        val ctx = appContext
+        val localFile = if (sessionId != null && ctx != null) {
+            com.openminis.app.sandbox.PRootKernel
+                .resolveSessionHostPath(sessionId, linuxPath, ctx)
+                ?.takeIf { it.isFile }
+                ?: com.openminis.app.sandbox.PRootKernel.resolveHostPath(linuxPath)
+        } else {
+            com.openminis.app.sandbox.PRootKernel.resolveHostPath(linuxPath)
+        }
+        return localFile?.takeIf { it.isFile }
     }
 
     /**
@@ -1133,6 +1319,18 @@ class BrowserUseManager(
                 onCloseWindow?.invoke()
             }
 
+            // [FIX-261108-06 Android] A page's video asking for the full-window
+            // player while nobody is watching the tab is refused at once; the
+            // video stays inline (and paused by the headless script).
+            override fun onShowCustomView(view: android.view.View?, callback: CustomViewCallback?) {
+                if (!isUserWatching) {
+                    Log.i(TAG, "[media] full-window player refused: tab not watched")
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                super.onShowCustomView(view, callback)
+            }
+
             // [T-android-js-dialogs-256] Answer JS dialogs with a conservative
             // default INSTEAD of showing them, and record what happened.
             //
@@ -1230,7 +1428,19 @@ class BrowserUseManager(
 
     // -- Execute Action --
 
+    /**
+     * [FIX-261122-ANDROID-FETCH] Whatever an action reports - page info, page
+     * text, an execute_js result quoting location.href - names a minis page by
+     * its minis:// URL, never by its synthetic https origin.
+     */
     suspend fun execute(input: BrowserActionInput): BrowserActionResult {
+        val result = executeAction(input)
+        val text = MinisWebOrigin.displayText(result.text)
+        val page = result.pageURL?.let(MinisWebOrigin::displayText)
+        return if (text == result.text && page == result.pageURL) result else result.copy(text = text, pageURL = page)
+    }
+
+    private suspend fun executeAction(input: BrowserActionInput): BrowserActionResult {
         // (GH#245) Fail fast instead of driving a WebView that cannot answer.
         // The pool normally rebuilds such a tab before handing it out; this
         // catches the call that was already routed here when the flag flipped.
@@ -1245,7 +1455,7 @@ class BrowserUseManager(
         // diff-tracked action so the result can report what actually changed.
         val beforeFingerprint = if (input.action in PAGE_DIFF_ACTIONS) capturePageFingerprint() else null
         var result: BrowserActionResult = when (input.action) {
-            BrowserAction.NAVIGATE -> navigate(input.url, input.selector, input.timeoutMs)
+            BrowserAction.NAVIGATE -> navigate(input.url, input.selector, input.timeoutMs, input.hardReload)
             BrowserAction.SCREENSHOT -> return screenshot(
                 fullPage = input.fullPage,
                 elementSelector = input.selector,
@@ -1576,34 +1786,69 @@ class BrowserUseManager(
 
     // -- Navigate --
 
-    private suspend fun navigate(urlString: String?, waitSelector: String?, waitTimeoutMs: Int?): BrowserActionResult {
+    private suspend fun navigate(
+        urlString: String?,
+        waitSelector: String?,
+        waitTimeoutMs: Int?,
+        hardReload: Boolean = false,
+    ): BrowserActionResult {
         if (urlString.isNullOrEmpty()) return BrowserActionResult.error("Missing 'url' parameter")
 
         var normalized = urlString
         if (!normalized.contains("://")) normalized = "https://$normalized"
 
         val deferred = CompletableDeferred<Unit>()
-        navigationDeferred = deferred
-        _isLoading.value = true
+        // [FIX-261114-23] What the timeout did, for the result text.
+        var timeoutOutcome: BrowserNavigationTimeoutRule.Outcome? = null
 
         withContext(Dispatchers.Main) {
+            // A wait still open belongs to a navigation this one replaces:
+            // end it rather than leave it for its own timer.
+            navigationDeferred?.complete(Unit)
+            navigationDeferred = deferred
+            navigationCommitted = false
+            _isLoading.value = true
             // Re-assert the last applied viewport before loadUrl. Intercepted
             // navigations (minis://) served via shouldInterceptRequest skip
             // the layout pass that a real network load triggers, so without
             // this the page reports Android WebView's 980px no-meta fallback
             // even when a session override (e.g. 960x540) is active.
             lastAppliedViewport?.let { (w, h) -> applyViewport(w, h) }
-            webView.loadUrl(normalized)
+            // [INV-261121-BROWSER-CACHE-ANDROID] Same rule as iOS. The
+            // resource cache is per application, so this also drops the
+            // cached files of other tabs; cookies and site storage stay.
+            val plan = BrowserNavigateCacheRule.plan(normalized, MinisWebOrigin.display(webView.url), hardReload)
+            if (plan.clearCache) webView.clearCache(true)
+            Log.i(TAG, "navigate cache plan clear=${plan.clearCache} bypass=${plan.bypassCache} hard=$hardReload")
+            // [FIX-261122-ANDROID-FETCH] A minis:// page is loaded from its
+            // synthetic https origin so its fetch()/XHR work.
+            val loadTarget = MinisWebOrigin.toWeb(normalized) ?: normalized
+            if (plan.bypassCache) {
+                webView.loadUrl(loadTarget, BrowserNavigateCacheRule.noCacheRequestHeaders)
+            } else {
+                webView.loadUrl(loadTarget)
+            }
         }
 
         // Wait with timeout
         val handler = Handler(Looper.getMainLooper())
         val timeoutRunnable = Runnable {
+            // Only the wait this timer was started for: `===` is the
+            // generation check, so a timer can never end a later navigation's
+            // wait (and it is removed in `finally` however the wait ends).
             if (navigationDeferred === deferred) {
-                Log.w(TAG, "Navigation timed out for $normalized")
+                // [FIX-261114-23] A navigation that has not reached the page
+                // after 30 s is stopped: there is nothing to look at, and it
+                // would keep the renderer and the network busy under the next
+                // action. One that has is only slow to finish and is left
+                // loading, so its images and scripts can still arrive.
+                val outcome = BrowserNavigationTimeoutRule.onTimeout(committed = navigationCommitted)
+                timeoutOutcome = outcome
+                if (outcome == BrowserNavigationTimeoutRule.Outcome.STOPPED) runCatching { webView.stopLoading() }
+                Log.w(TAG, "Navigation timed out for $normalized committed=$navigationCommitted -> $outcome")
                 _isLoading.value = false
-                deferred.complete(Unit)
                 navigationDeferred = null
+                deferred.complete(Unit)
             }
         }
         handler.postDelayed(timeoutRunnable, NAVIGATION_TIMEOUT_MS)
@@ -1617,7 +1862,16 @@ class BrowserUseManager(
         _currentURL.value = _currentURL.value.ifEmpty { normalized }
         _isLoading.value = false
 
-        val meta = navigationMetadata()
+        var meta = navigationMetadata()
+        // [INV-261121-BROWSER-CACHE-ANDROID] As on iOS: for a minis:// file,
+        // say when it was last written, so a caller previewing its own edit
+        // can tell the load picked up the version it just saved.
+        if (normalized.startsWith("minis:", ignoreCase = true)) {
+            val file = runCatching { resolveMinisFile(android.net.Uri.parse(normalized)) }.getOrNull()
+            file?.let { BrowserNavigateCacheRule.fileModifiedLine(it.lastModified()) }?.let { meta += "\n  $it" }
+        }
+        val note = timeoutOutcome?.let { BrowserNavigationTimeoutRule.note(it, NAVIGATION_TIMEOUT_MS / 1000) }
+        if (note != null) meta += "\n  " + note
         // [T-android-navigate-wait-2026-10] B-6: optional post-load settle.
         // `selector` names an element that proves the RIGHT page is up; when it
         // doesn't appear we re-navigate once (GitCode /issues/new bounced back
@@ -1713,6 +1967,7 @@ class BrowserUseManager(
         val bitmap: Bitmap,
         val truncated: Boolean,
         val originalHeightPx: Int,
+        val budgetNotes: List<String> = emptyList(),
     )
 
     private suspend fun screenshot(
@@ -1731,6 +1986,7 @@ class BrowserUseManager(
                 truncated = captured.truncated,
                 originalHeightPx = captured.originalHeightPx,
                 scale = k,
+                budgetNotes = captured.budgetNotes,
             )
         }
         // [T-android-shot-gpu-first-2026-10] A detached pool WebView's
@@ -1761,10 +2017,14 @@ class BrowserUseManager(
         var didStretch = false
         var savedW = 0
         var savedH = 0
+        // [FIX-261114-22] Set for a full-page capture only.
+        var budget: ScreenshotPixelBudget.Plan? = null
+        var budgetNotes: List<String> = emptyList()
 
         // Measure full document height in CSS pixels.
         val cssScrollHeight = evaluateJavascript("document.documentElement.scrollHeight").let {
             it.trim().toIntOrNull() ?: 0
+        }
         }
         val density = webView.resources.displayMetrics.density
         val scrollHeightPx = if (cssScrollHeight > 0) {
@@ -1796,7 +2056,15 @@ class BrowserUseManager(
         val applied = lastAppliedViewport ?: currentProfile.viewportSize
         savedW = applied.first
         savedH = applied.second
-        val cssCappedHeight = (cappedPx / density).toInt().coerceAtLeast(savedH)
+        // [FIX-261114-22] The bitmap's pixel budget, decided before the
+        // stretch: a page that has to be cut is only stretched as far as
+        // it will be captured.
+        val stretchWidthPx = (savedW * density).toInt().coerceAtLeast(1)
+        val stretchHeightPx = cappedPx.coerceAtLeast((savedH * density).toInt())
+        val plan = ScreenshotPixelBudget.plan(stretchWidthPx, stretchHeightPx, density)
+        budget = plan
+        budgetNotes = ScreenshotPixelBudget.notes(plan, stretchWidthPx, stretchHeightPx, density)
+        val cssCappedHeight = (plan.captureHeightPx / density).toInt().coerceAtLeast(savedH)
         withContext(Dispatchers.Main) {
             applyViewport(savedW, cssCappedHeight)
         }
@@ -1808,11 +2076,12 @@ class BrowserUseManager(
         // never been drawn, which is why --full-page shots came out
         // partially blank below the first viewport.
         delay(FULL_PAGE_REPAINT_DELAY_MS)
-        Log.i(TAG, "full_page stretch: ${savedW}x$cssCappedHeight CSS (px=$cappedPx, original=$scrollHeightPx, truncated=$truncated)")
+        Log.i(TAG, "full_page stretch: ${savedW}x$cssCappedHeight CSS (px=$cappedPx, original=$scrollHeightPx, truncated=$truncated) " +
+            "budget scale=${plan.scale} bitmap=${plan.bitmapWidth}x${plan.bitmapHeight} downsampled=${plan.downsampled} cut=${plan.truncated}")
 
         val bitmap = try {
             // A stretched full page is far taller than a display can be.
-            captureWebViewBitmap(gpu = !didStretch)
+            captureWebViewBitmap(gpu = !didStretch, scale = budget?.scale ?: 1f)
         } finally {
             if (didStretch) {
                 withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
@@ -1821,7 +2090,12 @@ class BrowserUseManager(
             }
         } ?: return null
 
-        return FullPageCapture(bitmap = bitmap, truncated = truncated, originalHeightPx = originalHeightPx)
+        return FullPageCapture(
+            bitmap = bitmap,
+            truncated = truncated,
+            originalHeightPx = originalHeightPx,
+            budgetNotes = budgetNotes,
+        )
     }
 
     /** [T-android-browser-pdf] Archive the current page as a multi-page A4-ish PDF. */
@@ -1973,6 +2247,7 @@ class BrowserUseManager(
         originalHeightPx: Int = 0,
         note: String? = null,
         scale: Float = 1f,
+        budgetNotes: List<String> = emptyList(),
     ): BrowserActionResult {
         // [T-android-browser-shot-scale-2026-10] Optional downscale before
         // encoding — the JPEG bytes are the token cost, so half-size shots
@@ -2004,6 +2279,7 @@ class BrowserUseManager(
                 fullPage = fullPage,
                 truncated = truncated,
                 originalHeightPx = originalHeightPx,
+                budgetNotes = budgetNotes,
             ))
             if (note != null) {
                 append("\n  ").append(note)
@@ -2222,6 +2498,8 @@ class BrowserUseManager(
         fullPage: Boolean = false,
         truncated: Boolean = false,
         originalHeightPx: Int = 0,
+        /** [FIX-261114-22] What the pixel budget changed, one line each. */
+        budgetNotes: List<String> = emptyList(),
     ): String {
         val url = _currentURL.value
         val title = _pageTitle.value
@@ -2258,6 +2536,7 @@ class BrowserUseManager(
                 appendLine("  Full page: true")
                 if (originalHeightPx > 0) appendLine("  Original height: ${originalHeightPx}px")
                 if (truncated) appendLine("  Truncated: true (capped at ${MAX_FULL_PAGE_HEIGHT_PX}px)")
+                for (note in budgetNotes) appendLine("  $note")
             }
             append("  Scroll position: ($scrollX, $scrollY)")
         }
@@ -2313,7 +2592,11 @@ class BrowserUseManager(
      * live-preview thumbnail and the stretched full-page capture keep the
      * cheaper software draw. Any GPU-path miss falls through to that draw.
      */
-    private suspend fun captureWebViewBitmap(gpu: Boolean = false): Bitmap? = withContext(Dispatchers.Main) {
+    private suspend fun captureWebViewBitmap(
+        gpu: Boolean = false,
+        /** [FIX-261114-22] Image pixels per view pixel; below 1 only for a full page over the pixel budget. */
+        scale: Float = 1f,
+    ): Bitmap? = withContext(Dispatchers.Main) {
         try {
             // WebView may be detached (pool-owned, never added to a window), so
             // width/height can be 0. Ensure it has a layout box matching the
@@ -2346,8 +2629,15 @@ class BrowserUseManager(
                 w = targetW; h = targetH
             }
             if (gpu) HeadlessRenderHost.capture(webView, w, h)?.let { return@withContext it }
-            val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            // [FIX-261114-22] The view is as large as the page; the bitmap is
+            // what the budget allows. The last guard covers a view that came
+            // out larger than planned.
+            val bw = (w * scale).toInt().coerceAtLeast(1)
+            val bh = (h * scale).toInt().coerceAtLeast(1)
+                .coerceAtMost((ScreenshotPixelBudget.MAX_PIXELS * 2 / bw).toInt().coerceAtLeast(1))
+            val bitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bitmap)
+            if (scale != 1f) canvas.scale(scale, scale)
             // [T-android-browser-screenshot-scroll-offset] Undo the scroll
             // before drawing, or the capture is the scrolled-away region.
             //
@@ -3364,6 +3654,9 @@ class BrowserUseManager(
      */
     private var lastAppliedViewport: Pair<Int, Int>? = null
 
+    /** [FIX-261114-24] The CSS viewport this tab is laid out at now, or null before the first layout. */
+    val appliedViewport: Pair<Int, Int>? get() = lastAppliedViewport
+
     /**
      * Lay out the detached WebView at the given CSS-pixel viewport. Used by
      * [BrowserTabPool] to apply a session or global custom viewport override
@@ -3533,7 +3826,7 @@ class BrowserUseManager(
         var normalized = urlString
         if (!normalized.contains("://")) normalized = "https://$normalized"
         _isLoading.value = true
-        webView.loadUrl(normalized)
+        webView.loadUrl(MinisWebOrigin.toWeb(normalized) ?: normalized)
     }
 
     // -- JS Evaluation Helpers --

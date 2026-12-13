@@ -113,6 +113,12 @@ data class BrowserActionInput(
      * that must appear in the probe body.
      */
     val probeExpect: String? = null,
+    /**
+     * [INV-261121-BROWSER-CACHE-ANDROID] With `navigate`: clear the WebView
+     * resource cache and load the page with no-cache headers. `no_cache` is
+     * accepted as an alias, as on iOS.
+     */
+    val hardReload: Boolean = false,
 ) {
 
     /**
@@ -258,6 +264,7 @@ data class BrowserActionInput(
                     scriptFile = obj.optString("script_file").ifEmpty { null },
                     holdMinutes = if (obj.has("hold_minutes")) obj.optInt("hold_minutes") else null,
                     initScriptId = obj.optString("init_script_id").ifEmpty { obj.optString("id") },
+                    hardReload = obj.optBoolean("hard_reload", obj.optBoolean("no_cache", false)),
                 )
             } catch (_: Exception) {
                 null
