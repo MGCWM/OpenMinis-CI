@@ -248,7 +248,8 @@ fun SoulSettingsScreen(
         style = parsed.metadata.style
         lang = parsed.metadata.lang.ifBlank { SoulMetadata.DEFAULT.lang }
         pendingRestoreBody = null
-        body = parsed.body
+        // [merge-1.16] No body state on this branch: the editor derives it
+        // from baseline/pendingRestoreBody (upstream held it in state).
         loadedUser = parsed.metadata.user
         userName = loadedUser.shownValue(SoulUserProfile.KEY_NAME)
         userCall = loadedUser.shownValue(SoulUserProfile.KEY_CALL)
