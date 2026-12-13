@@ -1,6 +1,6 @@
 {
   "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
-  "updated_at": "2026-12-13T22:27:56+08:00",
+  "updated_at": "2026-12-13T22:35:14+08:00",
   "updated_by": "minis-b",
   "branch": "tall2",
   "head_commit": "0960bfc",
@@ -15,7 +15,7 @@
     "size_bytes": 89215368,
     "built_from_commit": "0960bfc",
     "ci_run": 49114846526,
-    "verified_on_device": false,
+    "verified_on_device": true,
     "ci_conclusion": "success",
     "signature_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5"
   },
@@ -25,14 +25,15 @@
     "note": "openssl 验证过的真实证书；subject=CN=MGCWM OpenMinis Android。67740d38 是手写解析算错的假指纹"
   },
   "working_state": {
-    "in_progress": "1.16 回归 1a/2/3/4 PASS（minis-a 报告）；1b Custom Tab 待 cai 手工点；5 MagicDNS FAIL 待 logcat [Net][Xparent] 行定位",
+    "in_progress": "MagicDNS 待修: A tailnet 后台全局 nameserver(cai) 或 B Go QueryDNS 兜底(minis-b)",
     "blocked": null,
     "next_up": [
       "可选深测: 默认路由切非直连后验证 proxy borrow 真 arm/restore（需 cai 改路由设置）",
       "可选补测: mobile_chrome profile 点 Google 链接 1 次 + 多 tab 场景",
       "可选: 完整登录（真实账号+密码+2FA）端到端验证",
       "内置预览 minis://workspace/*.html 打不开（单独排；绕过=127.0.0.1 http.server）"
-    ]
+    ],
+    "last_verified": "1.16 合并回归全 PASS 2026-12-13 (minis-a): Google 点链/Custom Tab/后台回调/审计/落盘; MagicDNS 上游缺口单列"
   },
   "known_issues": [
     {
