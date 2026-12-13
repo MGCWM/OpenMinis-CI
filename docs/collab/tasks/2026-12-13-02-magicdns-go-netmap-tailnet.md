@@ -3,7 +3,7 @@
 - **日期**: 2026-12-13
 - **执行者**: minis-b
 - **起始提交**: f7e37d1
-- **状态**: CI 绿 + verify-apk PASS，包已交付，真机复测待回填
+- **状态**: 真机复测全 PASS，关闭（2026-12-14 00:31 minis-a）
 
 ## 需求原文
 
@@ -37,8 +37,11 @@ tailnet 未配全局 nameserver 时连 *.ts.net 也 0ms SERVFAIL。
       （本机 linux 跑不了整包 test：netmon 符号仅 android/darwin 有，属既有平台限制）
 - [x] CI 49123436274 success；verify-apk PASS（md5 499ecc40323eb65f2e0c22c417dbbf27，
       基线证书）；libgojni.so 内 tailnetFallbackAnswer 符号在场
-- [ ] 真机（minis-a 复测三条）：nslookup ctyun-phone.tailaf8b5.ts.net 期望
-      100.71.139.45；logcat [Net][DNS] rcode=NoError；curl 对端 :8080 期望 400
+- [x] 真机复测全 PASS（minis-a 2026-12-14）：全名+短名均解析 100.71.139.45
+      （+AAAA）；logcat rcode=Success；curl 对端 :8080 400×3；按名字端到端
+      （全名/短名/代理/ALL_PROXY）全通；其他设备与公网无回归。
+      判读修正：in 0ms 只看 rcode 不看耗时（netmap 自答本就 0ms）；
+      getent hosts 只出 AAAA，取 IPv4 用 getent ahostsv4/nslookup
 
 ## 对后续的影响
 
@@ -49,6 +52,6 @@ tailnet 未配全局 nameserver 时连 *.ts.net 也 0ms SERVFAIL。
 
 ## 遗留 / 下一步
 
-- [ ] minis-a 复测三条（包 MinisUbuntu_1.16-ubuntu-dnsfix_ci.apk）
+- [x] minis-a 复测三条全 PASS，六项（1a/1b/2/3/4/5）全部关闭
 - [ ] exit-node-DNS 模式下公开名仍依赖节点上游（无上游时 SERVFAIL），
       属既有行为，本次不扩围
