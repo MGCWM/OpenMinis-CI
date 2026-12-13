@@ -77,7 +77,10 @@ object ShellTransparentNet {
         val dir = File(context.filesDir, "net").apply { mkdirs() }
         routesFile = File(dir, "xnet.routes")
         mapDir = File(dir, "xnet-map")
-        guestResolvConf = File(context.filesDir, "alpine-rootfs/etc/resolv.conf")
+        // [merge-1.16] Was alpine-rootfs (pre-Ubuntu leftover): that tree is
+        // deleted by RootfsManager.deleteLegacyAlpineRootfs, so guestResolvers()
+        // always read nothing and transparent-net DNS ran with no resolvers.
+        guestResolvConf = File(context.filesDir, "ubuntu-rootfs/etc/resolv.conf")
         routesPath = routesFile.absolutePath
         // A file from an earlier process names a listener that is gone.
         if (routesFile.delete()) AppLogger.info(TAG, "[Net][Xparent] removed the routes file of an earlier process")
