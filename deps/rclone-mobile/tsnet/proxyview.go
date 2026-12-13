@@ -41,8 +41,9 @@ type routeCache struct {
 	accept   bool
 	self     []netip.Addr // this node's tailnet addresses
 	suffix   string
-	short    map[string]bool       // peers' first DNS label, for bare MagicDNS names
-	peers    map[string]*peerBrief // by Tailscale IP, full DNS name and short name
+	short    map[string]bool         // peers' first DNS label, for bare MagicDNS names
+	peers    map[string]*peerBrief   // by Tailscale IP, full DNS name and short name
+	hosts    map[string][]netip.Addr // full MagicDNS name to Tailscale IPs (self + peers), for the DNS fallback
 	online   int
 	total    int
 	health   string
@@ -95,7 +96,7 @@ func currentRoutes() routeCache {
 }
 
 func refreshRoutes() {
-	next := routeCache{at: time.Now(), short: map[string]bool{}, peers: map[string]*peerBrief{}, state: "Stopped"}
+	next := routeCache{at: time.Now(), short: map[string]bool{}, peers: map[string]*peerBrief{}, hosts: map[string][]netip.Addr{}, state: "Stopped"}
 	mu.Lock()
 	s := srv
 	mu.Unlock()
@@ -127,6 +128,9 @@ func refreshRoutes() {
 					if label, _, _ := strings.Cut(st.Self.DNSName, "."); label != "" {
 						next.short[strings.ToLower(label)] = true
 					}
+					if name := strings.ToLower(strings.TrimSuffix(st.Self.DNSName, ".")); name != "" {
+						next.hosts[name] = append([]netip.Addr(nil), st.TailscaleIPs...)
+					}
 				}
 				for _, p := range st.Peer {
 					next.total++
@@ -146,6 +150,9 @@ func refreshRoutes() {
 					}
 					for _, ip := range p.TailscaleIPs {
 						next.peers[ip.String()] = b
+					}
+					if name := strings.ToLower(strings.TrimSuffix(p.DNSName, ".")); name != "" {
+						next.hosts[name] = append([]netip.Addr(nil), p.TailscaleIPs...)
 					}
 					if label != "" {
 						next.short[strings.ToLower(label)] = true
@@ -218,6 +225,14 @@ func (ProxyView) QueryDNS(ctx context.Context, query []byte, tcp bool) ([]byte, 
 	r := currentRoutes()
 	q, restore := qualifyShortName(query, r.suffix, r.short)
 	answer, err := QueryDNS(ctx, q, tcp)
+	if err != nil || dnsServfail(answer) {
+		// No upstream in the node's resolver (Android base config +
+		// no global nameservers): answer MagicDNS names from the
+		// netmap snapshot. See dnsfallback.go.
+		if fb, handled := tailnetFallbackAnswer(q, r.suffix, r.hosts); handled {
+			answer, err = fb, nil
+		}
+	}
 	if err != nil || restore == nil {
 		return answer, err
 	}
