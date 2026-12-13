@@ -3,7 +3,7 @@
 - **日期**: 2026-12-13
 - **执行者**: minis-b
 - **起始提交**: f7e37d1
-- **状态**: 已实现，待 CI + 真机复测
+- **状态**: CI 绿 + verify-apk PASS，包已交付，真机复测待回填
 
 ## 需求原文
 
@@ -35,7 +35,8 @@ tailnet 未配全局 nameserver 时连 *.ts.net 也 0ms SERVFAIL。
 - [x] 单测真跑 PASS（dnsfallback+dnsshort 抽独立模块跑：TestTailnetFallbackAnswer/
       TestDNSServfail/TestQualifyShortName 全过）；GOOS=android go vet ./tsnet/ 干净
       （本机 linux 跑不了整包 test：netmon 符号仅 android/darwin 有，属既有平台限制）
-- [ ] CI + verify-apk
+- [x] CI 49123436274 success；verify-apk PASS（md5 499ecc40323eb65f2e0c22c417dbbf27，
+      基线证书）；libgojni.so 内 tailnetFallbackAnswer 符号在场
 - [ ] 真机（minis-a 复测三条）：nslookup ctyun-phone.tailaf8b5.ts.net 期望
       100.71.139.45；logcat [Net][DNS] rcode=NoError；curl 对端 :8080 期望 400
 
@@ -48,6 +49,6 @@ tailnet 未配全局 nameserver 时连 *.ts.net 也 0ms SERVFAIL。
 
 ## 遗留 / 下一步
 
-- [ ] CI 绿 + 出包 + minis-a 复测三条
+- [ ] minis-a 复测三条（包 MinisUbuntu_1.16-ubuntu-dnsfix_ci.apk）
 - [ ] exit-node-DNS 模式下公开名仍依赖节点上游（无上游时 SERVFAIL），
       属既有行为，本次不扩围
