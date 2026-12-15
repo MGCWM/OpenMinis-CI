@@ -35,12 +35,12 @@ cai 问「浏览器还什么需要优化的地方吗」，minis-b 列三件（au
 ## 怎么验证的
 
 - [x] 编译/探针：两文件 kotlinc 语法扫描干净
-- [ ] CI
+- [x] CI 49614048160 attempt 1 success
 - [ ] 真机（minis-a）：navigate accounts.google.com 后 viewport 应为
       412x915（desktop pin 还在）；logcat 应有 "cold navigate, borrow
       pre-armed"（或 staying direct，取决于路由）；邮箱提交仍进
       challenge/pwd。封锁网络下的 borrow 实效仍待有条件时验
-- [ ] 签名核验
+- [x] 签名核验 verify-apk 全 PASS（dex 含 borrow pre-armed）
 
 ## 对后续的影响
 
