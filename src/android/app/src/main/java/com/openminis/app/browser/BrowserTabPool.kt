@@ -3147,8 +3147,20 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             targetProfile.userAgentString
         }
         val (baseW, baseH) = resolvedViewportSize()
-        val wantW = if (ov != null && ov.vw > 0 && ov.vh > 0) ov.vw else baseW
-        val wantH = if (ov != null && ov.vw > 0 && ov.vh > 0) ov.vh else baseH
+        // [fix43] Same identity guard for the viewport: fix42 pinned the
+        // UA to mobile on auth domains but a stored desktop pin still
+        // left a 1280x800 viewport next to it (device retest). Pin the
+        // mobile profile size too, unless the agent set an explicit
+        // session/global custom viewport - that choice outranks us.
+        val authViewport = if (GoogleAuthRouter.isGoogleAuthFlow(url) &&
+            customViewportOverride() == null
+        ) {
+            UserAgentProfile.MOBILE_CHROME.viewportSize
+        } else {
+            null
+        }
+        val wantW = authViewport?.first ?: if (ov != null && ov.vw > 0 && ov.vh > 0) ov.vw else baseW
+        val wantH = authViewport?.second ?: if (ov != null && ov.vw > 0 && ov.vh > 0) ov.vh else baseH
 
         val applied = appliedConfigs[tab.id]
         if (applied != null && applied.origin == origin &&

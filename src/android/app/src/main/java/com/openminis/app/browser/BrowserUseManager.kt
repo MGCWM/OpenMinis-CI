@@ -1820,6 +1820,16 @@ class BrowserUseManager(
             val plan = BrowserNavigateCacheRule.plan(normalized, MinisWebOrigin.display(webView.url), hardReload)
             if (plan.clearCache) webView.clearCache(true)
             Log.i(TAG, "navigate cache plan clear=${plan.clearCache} bypass=${plan.bypassCache} hard=$hardReload")
+            // [fix43] Programmatic loadUrl never fires
+            // shouldOverrideUrlLoading, so a cold navigate straight to a
+            // Google auth URL used to dial direct and die with a TLS
+            // reset on blocked networks - the borrow only armed on
+            // link clicks. Arm it before the load, same as the click
+            // path; onPageStarted hands it back on non-auth landings.
+            if (GoogleAuthRouter.isGoogleAuthFlow(normalized)) {
+                WebViewNetworkProxy.beginGoogleAuthOverride(borrowToken)
+                Log.i(TAG, "Google auth: cold navigate, borrow pre-armed")
+            }
             // [FIX-261122-ANDROID-FETCH] A minis:// page is loaded from its
             // synthetic https origin so its fetch()/XHR work.
             val loadTarget = MinisWebOrigin.toWeb(normalized) ?: normalized
@@ -3825,6 +3835,13 @@ class BrowserUseManager(
         var normalized = urlString
         if (!normalized.contains("://")) normalized = "https://$normalized"
         _isLoading.value = true
+        // [fix43] Same cold-load borrow pre-arm as navigate(): tab
+        // creation and the browser sheet's address bar both land here,
+        // and neither fires shouldOverrideUrlLoading.
+        if (GoogleAuthRouter.isGoogleAuthFlow(normalized)) {
+            WebViewNetworkProxy.beginGoogleAuthOverride(borrowToken)
+            Log.i(TAG, "Google auth: cold loadURL, borrow pre-armed")
+        }
         webView.loadUrl(MinisWebOrigin.toWeb(normalized) ?: normalized)
     }
 
