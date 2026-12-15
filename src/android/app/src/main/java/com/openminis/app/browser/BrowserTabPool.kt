@@ -3123,8 +3123,24 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
     private fun applyOriginOverrides(tab: Tab, url: String) {
         val origin = originOf(url)
         val ov = origin?.let { originOverrides[it] }
-        val targetProfile = ov?.uaProfile ?: userAgentProfile
-        val targetCustom = if (ov?.uaProfile != null) ov.uaCustom else customUserAgentString
+        // [fix42] Google auth domains always run the mobile-Chrome
+        // identity: a desktop UA is rejected at email submit even with
+        // self-consistent client hints (the WebView engine's TLS/CH
+        // surface stays Android), device-verified 2026-12-16. A stored
+        // per-origin desktop pin must not resurrect that identity here;
+        // the stored override itself is left untouched.
+        val targetProfile = if (GoogleAuthRouter.isGoogleAuthFlow(url)) {
+            UserAgentProfile.MOBILE_CHROME
+        } else {
+            ov?.uaProfile ?: userAgentProfile
+        }
+        val targetCustom = if (targetProfile == UserAgentProfile.CUSTOM && ov?.uaProfile != null) {
+            ov.uaCustom
+        } else if (targetProfile == UserAgentProfile.CUSTOM) {
+            customUserAgentString
+        } else {
+            null
+        }
         val resolvedUa = if (targetProfile == UserAgentProfile.CUSTOM && !targetCustom.isNullOrEmpty()) {
             targetCustom
         } else {

@@ -13,9 +13,12 @@ object BrowserUseJS {
      * Google sign-in / OAuth surface. Google permanently rejects WebView-based
      * sign-in via multi-signal detection (UA, X-Requested-With, Sec-CH-UA, JS
      * surface, TLS ClientHello). The TLS ClientHello and X-Requested-With are
-     * not addressable from JS, but the JS-surface half IS, and combined with a
-     * desktop-Chrome UA it clears enough signals that accounts.google.com
-     * serves the normal login page instead of 403 disallowed_useragent.
+     * not addressable from JS, but the JS-surface half IS: with client
+     * hints made self-consistent with the UA in force (mobile-Chrome
+     * identity on auth domains, see the origin-override guard in
+     * BrowserTabPool - a desktop UA is rejected at email submit even with
+     * consistent hints, device-verified 2026-12-16), accounts.google.com
+     * serves the normal login flow instead of the rejected page.
      *
      * Gated by host so it only ever runs on Google auth domains — it must NOT
      * alter the JS surface for the page the user is actually trying to sign
@@ -46,27 +49,65 @@ object BrowserUseJS {
           var m = /Chrome\/(\d+)/.exec(ua);
           var major = m ? m[1] : '';
           var isMobile = /Mobile|Android/.test(ua);
+          // [fix42] Patch at PROTOTYPE level. This WebView's
+          // navigator.userAgentData is not [SameObject] - every read
+          // mints a fresh NavigatorUAData - so the old instance-level
+          // defineProperty calls landed on a throwaway object and the
+          // page kept seeing "Android WebView / mobile / Android" next
+          // to a desktop UA: two identities, rejected at email submit
+          // (device-verified 2026-12-16, box.simular.ai). Prototype
+          // getters are inherited by every minted instance; the
+          // Navigator.prototype getter additionally returns one
+          // self-consistent object with toJSON/getHighEntropyValues.
           try {
-            if (navigator.userAgentData && navigator.userAgentData.brands && major) {
+            if (major) {
+              var BR = [
+                { brand: 'Google Chrome', version: major },
+                { brand: 'Chromium', version: major },
+                { brand: 'Not_A Brand', version: '24' }
+              ];
+              var PLAT = isMobile ? 'Android' : 'Linux';
+              var am = /Android ([0-9]+)/.exec(ua);
+              var mm = /Android [0-9.]+; ([^;)]+)/.exec(ua);
+              var HEV = {
+                brands: BR, mobile: isMobile, platform: PLAT,
+                platformVersion: isMobile ? ((am ? am[1] : '16') + '.0.0') : '6.8.0',
+                architecture: isMobile ? '' : 'x86',
+                bitness: isMobile ? '' : '64',
+                model: isMobile && mm ? mm[1].trim() : '',
+                uaFullVersion: major + '.0.0.0',
+                fullVersionList: [
+                  { brand: 'Google Chrome', version: major + '.0.0.0' },
+                  { brand: 'Chromium', version: major + '.0.0.0' },
+                  { brand: 'Not_A Brand', version: '24.0.0.0' }
+                ],
+                wow64: false
+              };
               try {
-                Object.defineProperty(navigator.userAgentData, 'brands', {
-                  get: function() { return [
-                    { brand: 'Google Chrome', version: major },
-                    { brand: 'Chromium', version: major },
-                    { brand: 'Not_A Brand', version: '24' }
-                  ]; },
-                  configurable: true
+                Object.defineProperty(NavigatorUAData.prototype, 'brands', {
+                  get: function() { return BR; }, configurable: true
                 });
-              } catch (_) {}
-              try {
-                Object.defineProperty(navigator.userAgentData, 'mobile', {
+                Object.defineProperty(NavigatorUAData.prototype, 'mobile', {
                   get: function() { return isMobile; }, configurable: true
                 });
+                Object.defineProperty(NavigatorUAData.prototype, 'platform', {
+                  get: function() { return PLAT; }, configurable: true
+                });
               } catch (_) {}
               try {
-                Object.defineProperty(navigator.userAgentData, 'platform', {
-                  get: function() { return isMobile ? 'Android' : 'Linux'; },
-                  configurable: true
+                Object.defineProperty(Navigator.prototype, 'userAgentData', {
+                  configurable: true,
+                  get: function() {
+                    return {
+                      brands: BR, mobile: isMobile, platform: PLAT,
+                      toJSON: function() {
+                        return { brands: BR, mobile: isMobile, platform: PLAT };
+                      },
+                      getHighEntropyValues: function() {
+                        return Promise.resolve(HEV);
+                      }
+                    };
+                  }
                 });
               } catch (_) {}
             }
