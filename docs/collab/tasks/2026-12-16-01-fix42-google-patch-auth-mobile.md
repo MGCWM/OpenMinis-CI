@@ -40,11 +40,11 @@ Continue with Google 实测）给出根因与源码修法，本卡落地。
 ## 怎么验证的
 
 - [x] 编译/探针：两文件 kotlinc 语法扫描干净（无 expecting 类错误）
-- [ ] CI
+- [x] CI 49605559738 attempt 2 success（attempt 1 KSP 拉取抖动）
 - [ ] 真机（minis-a）：accounts.google.com（desktop pin 还在）直接
       navigate → 应自动落 mobile UA → 提交邮箱进 challenge/pwd；
       execute_js 查 brands=[Google Chrome 138, Chromium 138, …]
-- [ ] 签名核验
+- [x] 签名核验 verify-apk 全 PASS（基线证书，dex 含 NavigatorUAData）
 
 ## 对后续的影响
 
