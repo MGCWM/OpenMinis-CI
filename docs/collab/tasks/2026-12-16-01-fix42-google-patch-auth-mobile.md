@@ -3,7 +3,7 @@
 - **日期**: 2026-12-16
 - **执行者**: minis-b
 - **起始提交**: ec9aca2
-- **状态**: CI/真机待回填
+- **状态**: 真机复测 4/4 PASS，关闭（2026-12-16 minis-a）
 
 ## 需求原文
 
@@ -41,9 +41,12 @@ Continue with Google 实测）给出根因与源码修法，本卡落地。
 
 - [x] 编译/探针：两文件 kotlinc 语法扫描干净（无 expecting 类错误）
 - [x] CI 49605559738 attempt 2 success（attempt 1 KSP 拉取抖动）
-- [ ] 真机（minis-a）：accounts.google.com（desktop pin 还在）直接
-      navigate → 应自动落 mobile UA → 提交邮箱进 challenge/pwd；
-      execute_js 查 brands=[Google Chrome 138, Chromium 138, …]
+- [x] 真机复测 4/4 PASS（minis-a 2026-12-16，无 init script、无手动
+      切 UA）：navigate accounts.google.com 自动 mobile UA（desktop
+      pin 的 viewport 1280x800 还在，UA 已被护栏拉回 mobile，无害）；
+      brands=Google Chrome 138/Chromium 138/Not_A Brand 24，
+      mobile=true、platform=Android、maxTouchPoints=5；提交邮箱
+      直落 challenge/pwd，密码框可见免 reload
 - [x] 签名核验 verify-apk 全 PASS（基线证书，dex 含 NavigatorUAData）
 
 ## 对后续的影响
@@ -58,4 +61,4 @@ Continue with Google 实测）给出根因与源码修法，本卡落地。
 
 ## 遗留 / 下一步
 
-- [ ] CI 绿 + verify-apk + 真机复测回填
+- [x] 全部关闭
