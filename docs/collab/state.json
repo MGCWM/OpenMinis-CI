@@ -1,6 +1,6 @@
 {
   "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
-  "updated_at": "2026-12-16T02:41:02+08:00",
+  "updated_at": "2026-12-16T09:40:05+08:00",
   "updated_by": "minis-b",
   "branch": "tall2",
   "head_commit": "a49bc7d",
@@ -25,7 +25,7 @@
     "note": "openssl 验证过的真实证书；subject=CN=MGCWM OpenMinis Android。67740d38 是手写解析算错的假指纹"
   },
   "working_state": {
-    "in_progress": "fix43 待真机复测: auth viewport 412x915 + cold navigate pre-armed 日志",
+    "in_progress": null,
     "blocked": null,
     "next_up": [
       "可选深测: 默认路由切非直连后验证 proxy borrow 真 arm/restore（需 cai 改路由设置）",
@@ -33,7 +33,7 @@
       "可选: 完整登录（真实账号+密码+2FA）端到端验证",
       "内置预览 minis://workspace/*.html 打不开（单独排；绕过=127.0.0.1 http.server）"
     ],
-    "last_verified": "fix42 真机 4/4 PASS 2026-12-16 (minis-a): auth 域自动 mobile, brands 自洽, 邮箱直落 challenge/pwd"
+    "last_verified": "fix43 真机 3/3 PASS 2026-12-16 (minis-a): viewport 412x915, pre-armed 日志触发, 邮箱落 challenge/pwd"
   },
   "known_issues": [
     {
@@ -79,5 +79,5 @@
     "内置预览 minis://workspace/*.html 打不开（单独排；绕过=127.0.0.1 http.server）",
     "未排期独立项: 敏感动作分级确认 / app 内审计查看页 / preflight 拒绝留痕"
   ],
-  "verified_on_device": false
+  "verified_on_device": true
 }

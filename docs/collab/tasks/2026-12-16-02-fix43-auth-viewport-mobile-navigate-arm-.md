@@ -3,7 +3,7 @@
 - **日期**: 2026-12-16
 - **执行者**: minis-b
 - **起始提交**: 4abf5ab
-- **状态**: CI/真机待回填
+- **状态**: 真机复测 3/3 PASS，关闭（2026-12-16 minis-a）
 
 ## 需求原文
 
@@ -36,10 +36,12 @@ cai 问「浏览器还什么需要优化的地方吗」，minis-b 列三件（au
 
 - [x] 编译/探针：两文件 kotlinc 语法扫描干净
 - [x] CI 49614048160 attempt 1 success
-- [ ] 真机（minis-a）：navigate accounts.google.com 后 viewport 应为
-      412x915（desktop pin 还在）；logcat 应有 "cold navigate, borrow
-      pre-armed"（或 staying direct，取决于路由）；邮箱提交仍进
-      challenge/pwd。封锁网络下的 borrow 实效仍待有条件时验
+- [x] 真机复测 3/3 PASS（minis-a 2026-12-16）：viewport 412x915
+      （innerWidth/Height 一致，身份全 mobile）；logcat cold
+      loadURL + cold navigate pre-armed 均触发（当前无 non-Direct
+      scope，staying direct，符合预期）；邮箱提交落 challenge/pwd。
+      封锁网络下 borrow 实效仍待有条件时验；pwd 首屏偶发 Loading
+      需 reload，SPA 时序已知问题
 - [x] 签名核验 verify-apk 全 PASS（dex 含 borrow pre-armed）
 
 ## 对后续的影响
@@ -51,4 +53,4 @@ cai 问「浏览器还什么需要优化的地方吗」，minis-b 列三件（au
 
 ## 遗留 / 下一步
 
-- [ ] CI 绿 + verify-apk + 真机回填；minis://workspace 预览未指派
+- [x] 关闭；minis://workspace 预览未指派，pwd 首屏偶发 Loading 未修
