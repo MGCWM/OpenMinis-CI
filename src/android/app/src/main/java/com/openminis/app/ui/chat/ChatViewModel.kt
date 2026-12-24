@@ -9237,6 +9237,9 @@ class ChatViewModel(
         if (_isStreaming.value) return RETRY_BUSY
         // [T-android-mute-reset-on-drain] Retry is new work, as on iOS.
         com.openminis.app.agent.jobs.AgentJobRegistry.clearDelegationMute(activeSessionId)
+        // [fix45] The user's own send lifts the post-Stop hold: held
+        // programmatic cards drain together with this turn.
+        holdProgrammaticAfterStop = false
         _canResume.value = false
         val messages = _messages.value
         val index = messages.indexOfFirst { it.id == messageId }
@@ -19831,6 +19834,9 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
         // [lastTurnWasCancelled]. Set before `_isStreaming = false` below, so
         // the edge collector observes the flag already raised.
         lastTurnWasCancelled = true
+        // [fix45] An explicit Stop also holds programmatic queued prompts
+        // (background job cards) from auto-starting the next turn.
+        if (wasStreaming && !keepBackground) holdProgrammaticAfterStop = true
         // [T-sub-agents-queue] The user stopped this turn, so work it queued
         // must not start afterwards.
         //
@@ -20128,6 +20134,17 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
     private val idleDrain = QueueIdleDrain()
 
     /**
+     * [fix45] Set by an explicit Stop: programmatic queued prompts
+     * (background shell job cards, callbacks) must not auto-start a fresh
+     * turn afterwards - Stop means stop (cai, 2026-12-24). They stay
+     * queued and ride along with the user's next send; a queue holding
+     * the user's own typed prompt still drains as before. Mirrors the
+     * delegation mute cancelStream already applies to sub agents.
+     */
+    @Volatile
+    private var holdProgrammaticAfterStop = false
+
+    /**
      * @param auto an automatic kick (the `_isStreaming` edge, a failed
      *   compaction): never repeated for the same head of queue, and never
      *   drops the queue. An explicit kick (Stop, compaction done, model switch)
@@ -20143,6 +20160,23 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
             // [FIX-261127-SUBAGENT-QUEUE-ANDROID] The checks (empty, streaming,
             // compacting) and the claim are one step in QueueIdleDrain, so two
             // kicks landing together start one loop, not two.
+            // [fix45] After an explicit Stop, a queue of only programmatic
+            // prompts does not start a turn on its own, whichever kick
+            // asks (the stop's own, the isStreaming edge, compaction).
+            // The cards stay queued for the user's next send.
+            if (holdProgrammaticAfterStop &&
+                _promptQueue.value.none { it.origin == QueuedPromptOrigin.USER }
+            ) {
+                AppLogger.info(
+                    TAG_STREAM,
+                    "resumeQueueAfterCancel($reason): holding ${_promptQueue.value.size} " +
+                        "programmatic prompt(s) after user stop",
+                )
+                return@launch
+            }
+            if (_promptQueue.value.any { it.origin == QueuedPromptOrigin.USER }) {
+                holdProgrammaticAfterStop = false
+            }
             val verdict = idleDrain.tryClaim(
                 queue = _promptQueue.value,
                 isStreaming = _isStreaming.value,
