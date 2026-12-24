@@ -463,7 +463,34 @@ internal fun UserMessageBubble(
                             // but legacy sessions can carry pasted log dumps) blow
                             // up text layout the same way large assistant content
                             // does. User bubbles never stream so isStreaming=false.
-                            LargeContentGuard(
+                            // [fix44] Background shell job completion cards
+                            // (fix40) arrive as user-role messages carrying
+                            // up to 3000 chars of command+output; rendered
+                            // verbatim they flood the transcript (cai,
+                            // 2026-12-24). Collapse to a two-line summary
+                            // (state + title, exit + elapsed); tap toggles
+                            // the full text. The model still receives the
+                            // untouched message - this is display only.
+                            val jobCard = remember(message.id) {
+                                parseBackgroundJobCard(message.content)
+                            }
+                            var jobExpanded by remember(message.id) { mutableStateOf(false) }
+                            if (jobCard != null && !jobExpanded) {
+                                Text(
+                                    text = jobCard.summary,
+                                    color = textColor,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = 15.sp,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Start,
+                                    ),
+                                    modifier = bubbleModifier
+                                        .background(bubbleBg, shape)
+                                        .clip(shape)
+                                        .then(dashedStroke)
+                                        .clickable { jobExpanded = true }
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                )
+                            } else LargeContentGuard(
                                 content = message.content,
                                 isStreaming = false,
                                 stableKey = "user:${message.id}",
@@ -484,6 +511,11 @@ internal fun UserMessageBubble(
                                         .background(bubbleBg, shape)
                                         .clip(shape)
                                         .then(dashedStroke)
+                                        .then(
+                                            if (jobCard != null) {
+                                                Modifier.clickable { jobExpanded = false }
+                                            } else Modifier
+                                        )
                                         .padding(horizontal = 14.dp, vertical = 8.dp),
                                 )
                             }
@@ -971,3 +1003,36 @@ private fun ImageGalleryDialog(
 // changes height while earlier items remain frozen and their scroll positions
 // untouched.
 
+
+
+/** [fix44] Parsed header of a fix40 background-job completion card. */
+private class BackgroundJobCard(val summary: String)
+
+/**
+ * Recognize the exact card shape ShellJobRegistry.deliverCompletion
+ * injects ("[Background shell job finished|cancelled|failed]" + job_id /
+ * title / command / exit code lines) and reduce it to a two-line summary
+ * for display. Returns null for ordinary user text, including anything
+ * that merely mentions the marker mid-message.
+ */
+private fun parseBackgroundJobCard(content: String): BackgroundJobCard? {
+    val header = content.lineSequence().firstOrNull() ?: return null
+    val state = when (header.trim()) {
+        "[Background shell job finished]" -> "后台任务完成"
+        "[Background shell job cancelled]" -> "后台任务已取消"
+        "[Background shell job failed]" -> "后台任务失败"
+        else -> return null
+    }
+    var title = ""
+    var exitLine = ""
+    for (line in content.lineSequence().drop(1).take(4)) {
+        when {
+            line.startsWith("title: ") -> title = line.removePrefix("title: ").trim()
+            line.startsWith("exit code: ") -> exitLine = line.trim()
+        }
+    }
+    val first = if (title.isNotEmpty()) "$state：$title" else state
+    val second = listOf(exitLine, "点开看输出").filter { it.isNotEmpty() }
+        .joinToString(" · ")
+    return BackgroundJobCard("$first\n$second")
+}
