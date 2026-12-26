@@ -324,6 +324,18 @@ fun ChatSplitScaffold(
      * cold-start share takes, renders every time.
      */
     onOpenSharedDraft: (String) -> Unit,
+    /**
+     * [fix46] True when this scaffold is the CHAT route pushed over the
+     * SESSION_LIST route (notification / deep link / widget entry): the
+     * list already sits underneath in the NavHost, so seeding this
+     * scaffold's pane history with its own List item made Back land on
+     * the session list twice before reaching the launcher (cai's video,
+     * 2026-12-26). Single-pane then seeds Detail only, and Back pops
+     * the route onto the list below - one list, like a normal entry.
+     */
+    listUnderneath: Boolean = false,
+    /** [fix46] Pops this CHAT route; the back arrow's exit when [listUnderneath]. */
+    onBackPastDetail: () -> Unit = {},
 ) {
     val twoPane = shouldUseTwoPane()
 
@@ -441,12 +453,17 @@ fun ChatSplitScaffold(
             // why the session id is used raw rather than wrapped in a data
             // class that would need its own Parcelize.
             initialDestinationHistory = buildList {
-                add(
-                    ThreePaneScaffoldDestinationItem(
-                        ListDetailPaneScaffoldRole.List,
-                        null,
-                    ),
-                )
+                // [fix46] No List seed when the NavHost already holds the
+                // list underneath (see listUnderneath): Back from Detail
+                // then leaves this route instead of showing a second list.
+                if (!(listUnderneath && !twoPane && selectedSessionId != null)) {
+                    add(
+                        ThreePaneScaffoldDestinationItem(
+                            ListDetailPaneScaffoldRole.List,
+                            null,
+                        ),
+                    )
+                }
                 selectedSessionId?.let {
                     add(
                         ThreePaneScaffoldDestinationItem(
@@ -789,8 +806,15 @@ fun ChatSplitScaffold(
                     detailPane(
                         sessionId,
                         {
-                            selectedSessionId = null
-                            scope.launch { navigator.navigateBack() }
+                            // [fix46] With the list underneath and no pane
+                            // history left, the arrow exits this route onto
+                            // that list instead of revealing a duplicate.
+                            if (listUnderneath && !twoPane && !navigator.canNavigateBack()) {
+                                onBackPastDetail()
+                            } else {
+                                selectedSessionId = null
+                                scope.launch { navigator.navigateBack() }
+                            }
                         },
                         // "New Chat" swaps the DETAIL pane to a fresh draft and
                         // leaves the list pane standing. Routing this through
@@ -1159,6 +1183,11 @@ fun ChatSplitScaffoldRoute(
             initialSessionId = initialSessionId,
             detailPlaceholderKind = detailPlaceholderKind,
             visibleSessions = visibleSessions,
+            // [fix46] This CHAT entry sits over the session list: Back must
+            // not show the list twice (see ChatSplitScaffold.listUnderneath).
+            listUnderneath = initialSessionId != null &&
+                navController.previousBackStackEntry?.destination?.route == Routes.SESSION_LIST,
+            onBackPastDetail = { navController.popBackStack() },
             onOpenSharedDraft = { draft ->
                 navController.navigate(Routes.chat(draft)) {
                     popUpTo(Routes.SESSION_LIST) { inclusive = false }
