@@ -17821,6 +17821,11 @@ class ChatViewModel(
             "status" -> {
                 if (jobId.isNotBlank()) {
                     val job = owned(jobId) ?: return notFound(jobId)
+                    // [fix47] Polling a finished job means the agent has the
+                    // outcome; its completion card is no longer needed.
+                    if (job.state != com.openminis.app.sandbox.ShellJobRegistry.State.RUNNING) {
+                        job.resultConsumed = true
+                    }
                     ToolExecutionResult(registry.describe(job), true, toolTitle = toolTitle)
                 } else {
                     val list = registry.jobsFor(ownerSessionId)
@@ -17845,6 +17850,8 @@ class ChatViewModel(
                             "Its output arrives as a callback message when it finishes.",
                         true, toolTitle = toolTitle)
                 } else {
+                    // [fix47] Result fetched in-turn: skip the completion card.
+                    job.resultConsumed = true
                     ToolExecutionResult(
                         "job_id: ${job.id}\nstate: ${job.state}\nexit code: ${job.exitCode ?: "?"}\n" +
                             "elapsed: ${registry.formatElapsed(job.elapsedMs)}\ncommand: ${job.command}\n\n" +

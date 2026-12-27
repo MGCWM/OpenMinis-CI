@@ -32,6 +32,9 @@ object ShellJobRegistry {
     const val MAX_RETAINED_FINISHED = 20
     private const val CALLBACK_PREVIEW_CHARS = 3000
 
+    /** [fix47] Grace before the completion card goes out; see [deliverCompletion]. */
+    private const val COMPLETION_GRACE_MS = 15_000L
+
     enum class State { RUNNING, DONE, CANCELLED, FAILED }
 
     class ShellJob(
@@ -46,6 +49,14 @@ object ShellJobRegistry {
         @Volatile var finishedAtMs: Long? = null
         @Volatile var output: String? = null
         @Volatile var cancelRequested: Boolean = false
+
+        /**
+         * [fix47] The agent already fetched this finished job's outcome
+         * in-turn (action=result, or action=status on the finished job),
+         * so the completion card would only wake a redundant turn that
+         * answers "already handled" (cai's screenshot, 2026-12-27).
+         */
+        @Volatile var resultConsumed: Boolean = false
 
         /** ExecutionCoordinator session key: this job's private shell pool. */
         val jobSessionId: String get() = "shelljob-$id"
@@ -143,6 +154,21 @@ object ShellJobRegistry {
     }
 
     private fun deliverCompletion(job: ShellJob) {
+        // [fix47] Hold the card briefly: an agent polling in-turn usually
+        // fetches the result within seconds of the job finishing, and a
+        // card queued behind that turn only buys a redundant wake-up.
+        // Unfetched jobs still get their card after the grace.
+        scope.launch {
+            kotlinx.coroutines.delay(COMPLETION_GRACE_MS)
+            if (job.resultConsumed) {
+                AppLogger.info(TAG, "job ${job.id} completion card skipped — result already fetched")
+                return@launch
+            }
+            deliverCompletionNow(job)
+        }
+    }
+
+    private fun deliverCompletionNow(job: ShellJob) {
         val dispatcher = completionDispatcher
         if (dispatcher == null) {
             AppLogger.warning(TAG, "job ${job.id} finished (${job.state}) — no completion dispatcher installed")
