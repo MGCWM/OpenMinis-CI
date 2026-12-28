@@ -10204,6 +10204,30 @@ class ChatViewModel(
      * appended to agentHistory, persisted, and re-runs the agent loop.
      * Mirrors iOS AIChatViewModel.drainQueuedPrompts().
      */
+    /**
+     * [fix48] Withdraw queued background-job completion cards whose result
+     * the agent already fetched (fix47 marks them consumed). The 15s grace
+     * only covers a quick in-turn fetch; a card queued behind a long turn
+     * was still fed afterwards and bought a redundant "already handled"
+     * turn (cai's screenshot, 2026-12-28, fix47 installed). Checked again
+     * at feed time, the card and its dashed bubble simply disappear.
+     */
+    private fun dropConsumedJobCards() {
+        val registry = com.openminis.app.sandbox.ShellJobRegistry
+        val stale = _promptQueue.value.filter { prompt ->
+            if (prompt.origin != QueuedPromptOrigin.PROGRAMMATIC) return@filter false
+            val lines = prompt.text.lineSequence().take(2).toList()
+            if (lines.size < 2 || !lines[0].startsWith("[Background shell job ")) return@filter false
+            val jobId = lines[1].removePrefix("job_id: ").takeIf { it != lines[1] } ?: return@filter false
+            registry.job(jobId)?.resultConsumed == true
+        }
+        if (stale.isEmpty()) return
+        val staleIds = stale.map { it.id }.toSet()
+        _promptQueue.value = _promptQueue.value.filterNot { it.id in staleIds }
+        _messages.value = _messages.value.filterNot { it.queuedPromptId in staleIds }
+        AppLogger.info(TAG_STREAM, "[fix48] withdrew ${stale.size} consumed job card(s) before feeding")
+    }
+
     private suspend fun drainQueuedPrompts(
         provider: LLMProvider,
         systemPrompt: String?,
@@ -10211,6 +10235,10 @@ class ChatViewModel(
         fallbackStrategy: com.openminis.app.data.model.FallbackStrategy,
     ) {
         while (_promptQueue.value.isNotEmpty()) {
+            // [fix48] Cards whose result was fetched after they queued
+            // (past fix47's grace) are withdrawn, not fed.
+            dropConsumedJobCards()
+            if (_promptQueue.value.isEmpty()) break
             // [T-android-mute-reset-on-drain] A drained batch is a new turn.
             // Stopping a sub agent mutes the parent's CURRENT turn (a sibling
             // that finishes afterwards must not re-wake it); the mute used to
@@ -20167,6 +20195,8 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
             // [FIX-261127-SUBAGENT-QUEUE-ANDROID] The checks (empty, streaming,
             // compacting) and the claim are one step in QueueIdleDrain, so two
             // kicks landing together start one loop, not two.
+            // [fix48] Consumed job cards never start a turn either.
+            dropConsumedJobCards()
             // [fix45] After an explicit Stop, a queue of only programmatic
             // prompts does not start a turn on its own, whichever kick
             // asks (the stop's own, the isStreaming edge, compaction).
