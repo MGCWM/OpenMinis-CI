@@ -1,20 +1,20 @@
 {
   "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
-  "updated_at": "2026-12-28T10:11:51+08:00",
+  "updated_at": "2026-12-28T21:33:07+08:00",
   "updated_by": "htch-runtime",
   "branch": "tall2",
-  "head_commit": "585b13d",
-  "head_subject": "fix(shell-jobs): fix48 — withdraw consumed job cards at feed time",
+  "head_commit": "fc14ffb",
+  "head_subject": "feat(visual): fix49 — visual_agent tool, screenshot-to-action loop",
   "version": {
     "versionCode": 1600,
     "versionName": "1.16-ubuntu"
   },
   "latest_artifact": {
-    "file": "MinisUbuntu_1.16-ubuntu-fix48_ci.apk",
-    "md5": "87f542f674a7dbdd5678a150080183c1",
+    "file": "MinisUbuntu_1.16-ubuntu-fix49_ci.apk",
+    "md5": "452f7f72669b2c7f6d39f0150d200f5e",
     "size_bytes": 89237672,
     "built_from_commit": "9870392",
-    "ci_run": 52204088876,
+    "ci_run": 52302851148,
     "verified_on_device": true,
     "ci_conclusion": "success",
     "signature_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5"
@@ -25,7 +25,7 @@
     "note": "openssl 验证过的真实证书；subject=CN=MGCWM OpenMinis Android。67740d38 是手写解析算错的假指纹"
   },
   "working_state": {
-    "in_progress": "fix48: consumed job cards withdrawn at feed time (fix47 grace insufficient, cai screenshot 2026-12-28). Device retest pending; fix45/46 also pending.",
+    "in_progress": "fix49: visual_agent tool (screenshot->current model->a11y action loop, step cap, no-change stop). Device retest pending; fix45/46/48 also pending.",
     "blocked": null,
     "next_up": [
       "可选深测: 默认路由切非直连后验证 proxy borrow 真 arm/restore（需 cai 改路由设置）",
