@@ -114,11 +114,35 @@ object VisualAgentRunner {
             currentCoroutineContext().ensureActive()
             val stepStart = System.currentTimeMillis()
 
-            val shot = svc.captureScreenshot(Display.DEFAULT_DISPLAY)
-            val bitmap = shot.bitmap ?: return stopped(
-                history, step - 1,
-                "screenshot failed (${shot.errorCode ?: "unknown"}: ${shot.errorMessage ?: ""})",
-            )
+            // [fix50] takeScreenshot times out transiently (5s latch,
+            // seen on device 2026-12-28 right after home/tap); retry
+            // with backoff instead of silently stopping the run.
+            var shot = svc.captureScreenshot(Display.DEFAULT_DISPLAY)
+            var shotAttempt = 1
+            while (shot.bitmap == null && shotAttempt < 3) {
+                AppLogger.info(
+                    TAG,
+                    "step $step screenshot attempt $shotAttempt failed " +
+                        "(${shot.errorCode}: ${shot.errorMessage}); retrying",
+                )
+                kotlinx.coroutines.delay(800L * shotAttempt)
+                currentCoroutineContext().ensureActive()
+                shot = svc.captureScreenshot(Display.DEFAULT_DISPLAY)
+                shotAttempt++
+            }
+            val bitmap = shot.bitmap ?: run {
+                audit(
+                    sessionId, step,
+                    "screenshot failed after $shotAttempt attempts " +
+                        "(${shot.errorCode ?: "unknown"}: ${shot.errorMessage ?: ""})",
+                    false, stepStart,
+                )
+                return stopped(
+                    history, step - 1,
+                    "screenshot failed after $shotAttempt attempts " +
+                        "(${shot.errorCode ?: "unknown"}: ${shot.errorMessage ?: ""})",
+                )
+            }
             val screenW = bitmap.width
             val screenH = bitmap.height
             val png = encodePng(bitmap)
@@ -328,7 +352,9 @@ object VisualAgentRunner {
      */
     private fun stopped(history: List<String>, stepsDone: Int, why: String): ToolExecutionResult =
         ToolExecutionResult(
-            "visual_agent stopped after $stepsDone step(s): $why\n" + historyText(history),
+            "visual_agent stopped after $stepsDone step(s): $why\n" + historyText(history) +
+                "\nDo NOT call visual_agent again for this task — the actions above already " +
+                "happened on the phone and repeating them loops. Report this outcome to the user.",
             true,
         )
 

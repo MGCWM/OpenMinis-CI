@@ -272,6 +272,8 @@ object VisualActionLogic {
             appendLine(truncateUiDump(uiDump))
         }
         if (retryNote != null) appendLine(retryNote)
+        appendLine("Never tap the Minis app icon itself; if Minis is in the foreground, go home first.")
+        appendLine("If the target is not on this screen, swipe to the app drawer or another page instead of tapping unrelated icons.")
         append("Reply with exactly one JSON action object and nothing else.")
     }
 }
