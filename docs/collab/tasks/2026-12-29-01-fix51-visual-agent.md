@@ -3,7 +3,7 @@
 - **日期**: 2026-12-29
 - **执行者**: minis-b
 - **起始提交**: 9987d15
-- **状态**: CI/真机待回填
+- **状态**: CI 绿（52338781903 attempt 1），verify-apk PASS，真机待验
 
 ## 需求原文
 
@@ -26,9 +26,9 @@ cai 真机试 fix50 后：「不行比之前更笨了，找不到设置。」「
 ## 怎么验证的
 
 - [x] 全仓 grep visual_agent/VisualAgent = 0
-- [ ] CI
+- [x] CI：52338781903 attempt 1 success
 - [ ] 真机：工具列表无 visual_agent，富江恢复直操
-- [ ] 签名核验
+- [x] 签名核验：verify-apk 全 PASS，基线证书
 
 ## 对后续的影响
 
