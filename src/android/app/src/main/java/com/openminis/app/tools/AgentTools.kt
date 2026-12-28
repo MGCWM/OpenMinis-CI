@@ -59,6 +59,12 @@ object AgentTools {
             add(ReadImageTool.definition())
         }
         if (browserEnabled) add(browserUseDefinition())
+        // [visual-agent] Phone control drives the real device: never for a
+        // helper (depth 1, and a child tapping the phone under the parent
+        // is never what delegation meant). Exposed regardless of the main
+        // model's vision so a text-only model gets an explicit refusal
+        // from the dispatcher instead of silently lacking the tool.
+        if (!isHelper) add(visualAgentDefinition())
         if (memoryEnabled) {
             if (!isHelper) add(memoryWriteDefinition())
             add(memoryGetDefinition())
@@ -137,6 +143,30 @@ object AgentTools {
         ),
         required = listOf("tool_title"),
         propertyOrdering = listOf("tool_title", "action", "command", "background", "job_id", "timeout", "delay"),
+    )
+
+    // [visual-agent] AutoGLM-style loop: screenshot -> this session's model
+    // -> one JSON action -> accessibility execution, until done/fail/a gate.
+    private fun visualAgentDefinition(): AgentToolDefinition = AgentToolDefinition(
+        name = "visual_agent",
+        description = "Control the phone itself by sight: an inner loop screenshots the screen, " +
+            "shows it to this conversation's model, and executes one action per step " +
+            "(tap/swipe/input/back/home/wait) through the accessibility service, until the " +
+            "task is done, the model gives up, the screen stops changing, or max_steps is hit. " +
+            "Use it for tasks inside other apps (open an app, tap through its UI, type into a " +
+            "field) that shell_execute and browser_use cannot reach. Requires the Minis " +
+            "accessibility service enabled and a model with native image input; both refusals " +
+            "say so explicitly. It acts on the real device in the foreground — the user sees " +
+            "every step — so give it one concrete, bounded task, and do not use it for " +
+            "anything irreversible (sending, paying, deleting) unless the user asked for " +
+            "exactly that. The result reports how it stopped and every action taken.",
+        parameters = mapOf(
+            "tool_title" to AgentToolParam("string", "A concise 5-10 word summary shown to the user (e.g. 'Open Settings and enable Wi-Fi'). Use the same language as the user."),
+            "task" to AgentToolParam("string", "The goal, as one concrete instruction the inner loop can verify from screenshots (e.g. 'Open the Clock app and set a 7:00 alarm'). Include any text to type verbatim."),
+            "max_steps" to AgentToolParam("integer", "Step limit (default 30, maximum 100). Each step is one screenshot + one model call + one action."),
+        ),
+        required = listOf("tool_title", "task"),
+        propertyOrdering = listOf("tool_title", "task", "max_steps"),
     )
 
     // Aligned with iOS AIChatViewModel.swift browser_use definition

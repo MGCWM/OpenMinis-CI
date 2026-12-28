@@ -104,6 +104,17 @@ object AuditRecorder {
                 val url = args.optString("url", "")
                 listOf(action, url).filter { it.isNotBlank() }.joinToString(" ")
             }
+            // [visual-agent] Task text can carry dictated secrets; length only.
+            // Per-step lines (tool=visual_agent from the runner) carry
+            // step/action/summary instead and pass through that shape.
+            "visual_agent" -> {
+                val task = args.optString("task", "")
+                if (task.isNotEmpty()) "task(${task.length} chars) max_steps=${args.optInt("max_steps", 30)}"
+                else listOf(
+                    args.optInt("step", 0).takeIf { it > 0 }?.let { "step=$it" },
+                    args.optString("summary", "").ifBlank { args.optString("note", "") },
+                ).filterNotNull().filter { it.isNotBlank() }.joinToString(" ")
+            }
             "memory_write", "memory_get" ->
                 args.optString("key", "").ifBlank { args.optString("name", "") }
             else -> {
