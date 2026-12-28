@@ -15915,8 +15915,6 @@ class ChatViewModel(
                     )
                 }
             "memory_get" -> executeMemoryGetTool(argsJson)
-            // [visual-agent] Screenshot->model->action phone-control loop.
-            "visual_agent" -> executeVisualAgentTool(argsJson)
             // [T-port-user-ask] Card in the chat, then wait for the user.
             // [T-user-ask-exposure-guard] A run that does not offer the tool (the
             // setting is off, a helper / sub agent, a scheduled or other headless
@@ -17345,69 +17343,6 @@ class ChatViewModel(
      * still shows the image the user's model "read". Mirrors iOS
      * AIChatViewModel+ConcurrentTools read_image branch.
      */
-    /**
-     * [visual-agent] Run the visual phone-control loop on THIS session's
-     * model: a fresh provider built from the active entry (same instance,
-     * credential and overrides as the chat — no new configuration), so the
-     * loop never mutates [currentProvider] mid-turn. A text-only model is
-     * refused explicitly here, by capability flag, instead of failing
-     * obscurely on the first screenshot.
-     */
-    private suspend fun executeVisualAgentTool(argsJson: String): ToolExecutionResult {
-        if (isHelper) {
-            return ToolExecutionResult(
-                "visual_agent is not available to sub agents; the parent conversation must run it.",
-                false,
-            )
-        }
-        val args = try {
-            JSONObject(argsJson)
-        } catch (_: Exception) {
-            return ToolExecutionResult("visual_agent: arguments are not valid JSON.", false)
-        }
-        val task = args.optString("task", "").trim()
-        if (task.isEmpty()) {
-            return ToolExecutionResult("visual_agent: `task` is required.", false)
-        }
-        val maxSteps = com.openminis.app.agent.visual.VisualActionLogic.clampMaxSteps(
-            if (args.has("max_steps")) args.optInt("max_steps") else null,
-        )
-        if (!currentModelHasNativeVision) {
-            return ToolExecutionResult(
-                "visual_agent needs a model with native image input; this conversation's " +
-                    "model (${currentModel?.displayName ?: currentModel?.id ?: "unknown"}) is " +
-                    "text-only. Switch the session to a vision-capable model and retry.",
-                false,
-            )
-        }
-        val entry = _activeEntryId.value?.let { id ->
-            providerRepository.config.value.modelEntries.find { it.id == id }
-        }
-        val instance = entry?.let { providerRepository.instance(it.providerInstanceId) }
-        val provider = if (entry != null && instance != null) {
-            val apiKey = providerRepository.requestCredential(instance)
-                ?: return ToolExecutionResult(
-                    "visual_agent: no credential for provider ${instance.label.ifEmpty { instance.providerType.name }}.",
-                    false,
-                )
-            ProviderFactory.create(
-                instance, apiKey, currentModel ?: entry.model, context,
-                sessionId = activeSessionId, overrides = entry.overrides,
-            )
-        } else {
-            currentProvider ?: return ToolExecutionResult(
-                "visual_agent: no active model provider for this session.",
-                false,
-            )
-        }
-        return com.openminis.app.agent.visual.VisualAgentRunner.run(
-            sessionId = realSessionId.ifEmpty { sessionId },
-            task = task,
-            maxSteps = maxSteps,
-            provider = provider,
-        )
-    }
-
     private suspend fun executeReadImageTool(argsJson: String): ToolExecutionResult {
         val base = ReadImageTool.execute(argsJson, fsSessionId, context)
         // [T-android-vision-group / GH#182] Optional caller instruction focusing
