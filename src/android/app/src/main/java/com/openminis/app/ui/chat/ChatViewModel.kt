@@ -10552,11 +10552,46 @@ class ChatViewModel(
             val jobId = lines[1].removePrefix("job_id: ").takeIf { it != lines[1] } ?: return@filter false
             registry.job(jobId)?.resultConsumed == true
         }
-        if (stale.isEmpty()) return
-        val staleIds = stale.map { it.id }.toSet()
-        _promptQueue.update { q -> q.filterNot { it.id in staleIds } }
-        _messages.update { m -> m.filterNot { it.queuedPromptId in staleIds } }
-        AppLogger.info(TAG_STREAM, "[fix48] withdrew ${stale.size} consumed job card(s) before feeding")
+        if (stale.isNotEmpty()) {
+            val staleIds = stale.map { it.id }.toSet()
+            _promptQueue.update { q -> q.filterNot { it.id in staleIds } }
+            _messages.update { m -> m.filterNot { it.queuedPromptId in staleIds } }
+            AppLogger.info(TAG_STREAM, "[fix48] withdrew ${stale.size} consumed job card(s) before feeding")
+        }
+        // [fix61] Cards held a long time (fix45 stop-hold, long turn) and
+        // never consumed arrive as a late pile (device report 2026-12-29:
+        // 5 cards fed after the report). Collapse 2+ cards finished over
+        // 10 minutes ago into one summary prompt; output stays fetchable
+        // via action=result. A single stale card keeps its full preview.
+        val cutoff = System.currentTimeMillis() - 10 * 60_000L
+        val old = _promptQueue.value.mapNotNull { prompt ->
+            if (prompt.origin != QueuedPromptOrigin.PROGRAMMATIC) return@mapNotNull null
+            val lines = prompt.text.lineSequence().take(5).toList()
+            if (lines.size < 2 || !lines[0].startsWith("[Background shell job ")) return@mapNotNull null
+            val jobId = lines[1].removePrefix("job_id: ").takeIf { it != lines[1] } ?: return@mapNotNull null
+            val job = registry.job(jobId) ?: return@mapNotNull null
+            val finished = job.finishedAtMs ?: return@mapNotNull null
+            if (finished > cutoff) return@mapNotNull null
+            val title = lines.getOrNull(2)?.removePrefix("title: ") ?: job.title
+            val exit = lines.getOrNull(4) ?: "exit code: ${job.exitCode ?: "?"}"
+            Triple(prompt, jobId, "- $jobId · $title · $exit")
+        }
+        if (old.size >= 2) {
+            val summary = "[Background shell jobs finished earlier — ${old.size} job(s), results not fetched yet]\n" +
+                old.joinToString("\n") { it.third } +
+                "\nFetch any output you still need with shell_execute action=result job_id=<id>; ignore the rest."
+            val keepId = old.first().first.id
+            val dropIds = old.drop(1).map { it.first.id }.toSet()
+            _promptQueue.update { q ->
+                q.filterNot { it.id in dropIds }
+                    .map { if (it.id == keepId) it.copy(text = summary) else it }
+            }
+            _messages.update { m ->
+                m.filterNot { it.queuedPromptId in dropIds }
+                    .map { if (it.queuedPromptId == keepId) it.copy(content = summary) else it }
+            }
+            AppLogger.info(TAG_STREAM, "[fix61] collapsed ${old.size} stale job card(s) into one summary")
+        }
         }
     }
 
