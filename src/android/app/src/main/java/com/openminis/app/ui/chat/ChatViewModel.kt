@@ -10625,12 +10625,13 @@ class ChatViewModel(
                 requeueClaimedBatch(claimed)
                 continue
             }
+            var drainPaste: PastedParts? = null
             val drainedRow = try {
                 // [T-android-paste-mediaref] Same marker handling as the mid-loop
                 // inject path above — see the note there for why queued prompts
                 // need it at all. After the claim, so an aborted round does
                 // not consume the markers.
-                val drainPaste = buildPastedParts(userText, sid)
+                drainPaste = buildPastedParts(userText, sid)
                 if (drainPaste != null) {
                     _pastedTexts.value =
                         _pastedTexts.value.filterNot { it.id in drainPaste.consumedIds }
