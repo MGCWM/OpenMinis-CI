@@ -218,6 +218,84 @@ object BrowserUseJS {
             return out;
           }
           function push(e) { ring.push(e); if (ring.length > 1000) ring.shift(); }
+          // [audit-45] Bounded body capture. Previously every response was
+          // clone()d and text() read WHOLE: a 50MB download or an endless
+          // stream was buffered entire in page memory (the clone tee also
+          // back-pressures the page's own read), only for storeFull to
+          // reject anything over FULL_MAX and preview to keep 2000 chars.
+          // Now: binary content-types are never cloned; text bodies are
+          // stream-read from the clone up to FULL_MAX+1 bytes and the
+          // reader is cancelled past that, so capture memory is capped
+          // regardless of body size. bl reports content-length when known.
+          function captureFetchBody(resp, id, method, url, t0, qh, qb) {
+            function done(b, bl, stored) {
+              push({t:'fetch', id:id, m:method, u:String(url), s:resp.status, ms:Date.now()-t0, b:b, bl:bl, tb:stored, qh:qh, qb:qb, rh:headerObj(resp.headers)});
+            }
+            var ct = '';
+            var clen = -1;
+            try {
+              ct = String(resp.headers.get('content-type') || '').toLowerCase();
+              var cl = resp.headers.get('content-length');
+              if (cl != null) clen = parseInt(cl, 10);
+              if (isNaN(clen)) clen = -1;
+            } catch (_) {}
+            if (method === 'HEAD' || resp.status === 204 || resp.status === 304 || !resp.body) {
+              done('', clen > 0 ? clen : 0, false); return;
+            }
+            if (/^(image|video|audio|font)\//.test(ct) ||
+                ct.indexOf('application/octet-stream') === 0 ||
+                ct.indexOf('application/pdf') === 0 ||
+                ct.indexOf('application/zip') === 0) {
+              done('[binary body skipped: ' + (ct || 'unknown type') + (clen >= 0 ? ', ' + clen + ' bytes' : '') + ']',
+                   clen > 0 ? clen : 0, false);
+              return;
+            }
+            var c;
+            try { c = resp.clone(); } catch (_) { done('[body unreadable]', clen > 0 ? clen : 0, false); return; }
+            function finishText(text, truncated) {
+              var stored = truncated ? false : storeFull(id, text);
+              var bl = clen >= 0 ? clen : text.length;
+              var b = truncated
+                ? text.slice(0, 2000) + '...[capture capped at ' + FULL_MAX + ' chars' + (clen >= 0 ? ', body ' + clen + ' bytes' : '') + ']'
+                : preview(text);
+              done(b, bl, stored);
+            }
+            if (c.body && typeof c.body.getReader === 'function' && typeof TextDecoder !== 'undefined') {
+              var reader = c.body.getReader();
+              var dec = new TextDecoder();
+              var parts = []; var total = 0; var truncated = false;
+              (function pump() {
+                reader.read().then(function(r) {
+                  if (r.done) {
+                    parts.push(dec.decode());
+                    finishText(parts.join(''), truncated);
+                    return;
+                  }
+                  total += r.value.byteLength;
+                  if (total > FULL_MAX) {
+                    truncated = true;
+                    // Keep only up to the cap; cancel releases the tee so
+                    // the page's own stream is not held back.
+                    var keep = r.value.subarray(0, Math.max(0, r.value.byteLength - (total - FULL_MAX)));
+                    parts.push(dec.decode(keep, {stream: true}));
+                    try { reader.cancel(); } catch (_) {}
+                    finishText(parts.join(''), true);
+                    return;
+                  }
+                  parts.push(dec.decode(r.value, {stream: true}));
+                  pump();
+                }).catch(function() { done('[body unreadable]', clen > 0 ? clen : 0, false); });
+              })();
+            } else if (clen >= 0 && clen <= FULL_MAX) {
+              // No streaming reader: only whole-read bodies already known
+              // to fit the cap.
+              c.text().then(function(b) { finishText(b == null ? '' : String(b), false); })
+                .catch(function() { done('[body unreadable]', clen, false); });
+            } else {
+              done('[body skipped: size unknown or over capture cap' + (clen >= 0 ? ', ' + clen + ' bytes' : '') + ']',
+                   clen > 0 ? clen : 0, false);
+            }
+          }
           try {
             var of = window.fetch;
             if (of) {
@@ -234,15 +312,7 @@ object BrowserUseJS {
                 var t0 = Date.now();
                 var id = ++seq;
                 return of.apply(this, args).then(function(resp) {
-                  try {
-                    var c = resp.clone();
-                    c.text().then(function(b) {
-                      var stored = storeFull(id, b);
-                      push({t:'fetch', id:id, m:method, u:String(url), s:resp.status, ms:Date.now()-t0, b:preview(b), bl:(b == null ? 0 : String(b).length), tb:stored, qh:qh, qb:qb, rh:headerObj(resp.headers)});
-                    }).catch(function() {
-                      push({t:'fetch', id:id, m:method, u:String(url), s:resp.status, ms:Date.now()-t0, b:'[body unreadable]', qh:qh, qb:qb, rh:headerObj(resp.headers)});
-                    });
-                  } catch (_) {}
+                  try { captureFetchBody(resp, id, method, url, t0, qh, qb); } catch (_) {}
                   state.pending--; touch();
                   return resp;
                 }, function(err) {
@@ -271,19 +341,51 @@ object BrowserUseJS {
               return oo.apply(this, arguments);
             };
             XMLHttpRequest.prototype.send = function(b) {
-              var x = this; var st = Date.now();
-              try { if (x.__minis) x.__minis.qb = capBody(b, 2000); } catch (_) {}
+              var x = this;
+              // [audit-45] One loadend listener per XHR object, registered
+              // once. Previously every send() added another listener, so a
+              // reused XHR (polling loops commonly reuse one) accumulated
+              // them: the Nth response fired N handlers, decrementing
+              // state.pending N times (network-idle went negative/wrong)
+              // and pushing N duplicate ring entries. Per-send state now
+              // lives on __minis_send and is consumed exactly once.
+              if (!x.__minis_listening) {
+                x.__minis_listening = true;
+                x.addEventListener('loadend', function() {
+                  var snd = x.__minis_send;
+                  if (!snd) return;
+                  x.__minis_send = null;
+                  state.pending--; touch();
+                  try {
+                    var body = null;
+                    // responseText throws for blob/arraybuffer/document
+                    // responseTypes; only text shapes are capturable.
+                    if (!x.responseType || x.responseType === 'text') {
+                      try { body = x.responseText; } catch (_) {}
+                    }
+                    var stored = storeFull(snd.id, body);
+                    // Slice before preview(): the full string already
+                    // exists (XHR materialized it), but preview must not
+                    // copy it whole just to keep 2000 chars.
+                    var bl = body == null ? 0 : body.length;
+                    var bprev = body == null ? '' :
+                      (bl > 2000 ? body.slice(0, 2000) + '...[' + bl + ' chars]' : body);
+                    push({t:'xhr', id:snd.id, m:snd.m, u:snd.u, s:x.status, ms:Date.now()-snd.st, b:bprev, bl:bl, tb:stored, qh:snd.qh, qb:snd.qb, rh:rawHeaders(x.getAllResponseHeaders())});
+                  } catch (_) {}
+                });
+              }
+              // A send superseding an unfinished one (open()+send() reuse):
+              // settle the old pending count here, since its loadend either
+              // already fired or will find __minis_send replaced.
+              if (x.__minis_send) { state.pending--; }
+              x.__minis_send = {
+                id: ++seq, st: Date.now(),
+                m: (x.__minis && x.__minis.m) || 'GET',
+                u: (x.__minis && x.__minis.u) || '',
+                qh: (x.__minis && x.__minis.qh) || null,
+                qb: capBody(b, 2000)
+              };
               state.pending++; touch();
-              var id = ++seq;
-              x.addEventListener('loadend', function() {
-                state.pending--; touch();
-                try {
-                  var body = null;
-                  try { body = x.responseText; } catch (_) {}
-                  var stored = storeFull(id, body);
-                  push({t:'xhr', id:id, m:(x.__minis && x.__minis.m) || 'GET', u:(x.__minis && x.__minis.u) || '', s:x.status, ms:Date.now()-st, b:preview(body), bl:(body == null ? 0 : String(body).length), tb:stored, qh:(x.__minis && x.__minis.qh) || null, qb:(x.__minis && x.__minis.qb) || null, rh:rawHeaders(x.getAllResponseHeaders())});
-                } catch (_) {}
-              });
               return os.apply(this, arguments);
             };
           } catch (_) {}

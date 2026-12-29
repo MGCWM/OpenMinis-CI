@@ -397,6 +397,13 @@ class MinisApp : Application(), ImageLoaderFactory {
             }.onFailure {
                 Log.w("MinisApp", "startup rescheduleAll failed: ${it.message}")
             }
+            // [audit-44] Force-stop/update drops android-notification
+            // schedule alarms without BOOT_COMPLETED too; re-arm from prefs.
+            runCatching {
+                com.openminis.app.offload.ScheduledNotificationReceiver.rescheduleAll(this@MinisApp)
+            }.onFailure {
+                Log.w("MinisApp", "startup notification rescheduleAll failed: ${it.message}")
+            }
         }
 
         // T-android-fgs-timeout-crash: chain an UncaughtExceptionHandler

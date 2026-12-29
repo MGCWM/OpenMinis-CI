@@ -365,7 +365,24 @@ object UserAskCenter {
                 while (isActive) {
                     delay(1_000)
                     tick()
-                    if (_asks.value.values.none { it.state == UserAskState.PENDING }) break
+                    // [audit-2026-12-29] The exit decision and clearing
+                    // [tickJob] happen under the same lock [begin] adds
+                    // the ask and [startTicking] checks for a live ticker
+                    // under. Unsynchronised, the ticker could observe "no
+                    // pending" just before a begin() landed, begin() would
+                    // see this still-active job and start nothing, and the
+                    // ticker then exited — leaving the new ask with no
+                    // ticker and a timeout that never fires. Under the
+                    // lock the orders are safe: begin first -> the pending
+                    // ask keeps this ticker alive; exit first -> tickJob
+                    // is null and begin() starts a fresh ticker.
+                    val done = synchronized(lock) {
+                        if (_asks.value.values.none { it.state == UserAskState.PENDING }) {
+                            if (tickJob === coroutineContext[Job]) tickJob = null
+                            true
+                        } else false
+                    }
+                    if (done) break
                 }
             }
         }

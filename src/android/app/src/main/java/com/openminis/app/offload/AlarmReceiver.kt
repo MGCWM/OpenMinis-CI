@@ -40,6 +40,13 @@ class AlarmReceiver : BroadcastReceiver() {
             } catch (t: Throwable) {
                 AppLogger.warning(TAG, "scheduled-task rescheduleAll failed: ${t.message}")
             }
+            // [audit-44] Same drop applies to android-notification schedule
+            // alarms; re-arm the not-yet-fired ones from their prefs store.
+            try {
+                ScheduledNotificationReceiver.rescheduleAll(context)
+            } catch (t: Throwable) {
+                AppLogger.warning(TAG, "scheduled-notification rescheduleAll failed: ${t.message}")
+            }
             return
         }
 

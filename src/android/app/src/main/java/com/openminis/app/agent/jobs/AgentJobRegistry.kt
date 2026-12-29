@@ -269,6 +269,18 @@ object AgentJobRegistry {
             agentName = agentName, runSessionId = runSessionId, wasResumed = wasResumed,
         )
         _jobs.update { it + (job.id to job) }
+        // [audit-2026-12-29] This job now counts itself against the cap, so
+        // a drain claim for its parent (if any) is materialised: drop the
+        // oldest one instead of counting the slot twice.
+        job.target.parentSessionIdOrNull?.let { parent ->
+            synchronized(queuedDelegations) {
+                val claims = drainReservations[parent]
+                if (!claims.isNullOrEmpty()) {
+                    claims.removeAt(0)
+                    if (claims.isEmpty()) drainReservations.remove(parent)
+                }
+            }
+        }
         pruneFinished()
         AppLogger.info(TAG, "REGISTER ${job.logLabel} then=$resolvedThen")
         return job
@@ -310,9 +322,18 @@ object AgentJobRegistry {
         _jobs.value.values.filter { it.isActive }.mapNotNull { it.target.parentSessionIdOrNull }
             .groupingBy { it }.eachCount()
 
-    /** [T-new-limits] Whether [parentSessionId] may start one more child job now. */
-    fun canStartChildJob(parentSessionId: String): Boolean =
-        runningChildJobCount(parentSessionId) < maxConcurrentChildJobsPerParent
+    /**
+     * [T-new-limits] Whether [parentSessionId] may start one more child job
+     * now. [audit-2026-12-29] Drain claims whose job has not registered yet
+     * count too — the slot is spoken for from the moment the drain picks
+     * the entry, not from the asynchronous registration.
+     */
+    fun canStartChildJob(parentSessionId: String): Boolean {
+        val reserved = synchronized(queuedDelegations) {
+            liveReservationsLocked(parentSessionId, System.currentTimeMillis())
+        }
+        return runningChildJobCount(parentSessionId) + reserved < maxConcurrentChildJobsPerParent
+    }
 
     /**
      * [T-new-limits] Wait until [parentSessionId] has a free child slot, at most
@@ -353,6 +374,33 @@ object AgentJobRegistry {
     const val MAX_QUEUED_DELEGATIONS_PER_PARENT = 10
 
     private val queuedDelegations = mutableListOf<QueuedDelegation>()
+
+    /**
+     * [audit-2026-12-29] Slots claimed by [drainQueuedDelegations] whose job
+     * has not registered yet (parent -> claim timestamps), guarded by the
+     * [queuedDelegations] lock. A starter only LAUNCHES the re-entry on the
+     * parent's view model and returns; the job registers asynchronously, so
+     * the per-call `startedFor` set alone could not stop two concurrent
+     * drains (or a drain right after another) from each starting one more
+     * child of the same parent before either occupied its slot — blowing
+     * past [maxConcurrentChildJobsPerParent]. A claim counts against the
+     * cap in [canStartChildJob] until [register] materialises it (the job
+     * then counts itself) or it expires: a starter that returned true but
+     * whose re-entry never registers (view model cleared, early reject)
+     * must not hold the slot forever.
+     */
+    private val drainReservations = HashMap<String, MutableList<Long>>()
+
+    /** How long a drain claim holds its slot awaiting registration. */
+    private const val DRAIN_RESERVATION_TTL_MS = 120_000L
+
+    /** Live (unexpired) drain claims of [parentSessionId]; caller holds the queue lock. */
+    private fun liveReservationsLocked(parentSessionId: String, nowMs: Long): Int {
+        val claims = drainReservations[parentSessionId] ?: return 0
+        claims.removeAll { nowMs - it >= DRAIN_RESERVATION_TTL_MS }
+        if (claims.isEmpty()) drainReservations.remove(parentSessionId)
+        return claims.size
+    }
 
     /**
      * [T-android-sidebar-subagent-running] Bumped whenever the queue changes.
@@ -478,13 +526,25 @@ object AgentJobRegistry {
         val startedFor = HashSet<String>()
         while (true) {
             val next = synchronized(queuedDelegations) {
+                // [audit-2026-12-29] Pick AND claim the slot in the same
+                // critical section: the cap check here counts live claims,
+                // so a concurrent drain cannot also pick an entry of a
+                // parent whose last slot this drain just claimed.
+                val nowMs = System.currentTimeMillis()
                 val i = queuedDelegations.indexOfFirst {
-                    it.parentSessionId !in startedFor && canStartChildJob(it.parentSessionId)
+                    it.parentSessionId !in startedFor &&
+                        runningChildJobCount(it.parentSessionId) +
+                            liveReservationsLocked(it.parentSessionId, nowMs) <
+                            maxConcurrentChildJobsPerParent
                 }
-                if (i < 0) null else queuedDelegations.removeAt(i).also { queueRevision.value++ }
+                if (i < 0) null else queuedDelegations.removeAt(i).also { picked ->
+                    drainReservations.getOrPut(picked.parentSessionId) { mutableListOf() }.add(nowMs)
+                    queueRevision.value++
+                }
             } ?: return
             val starter = queuedStarters[next.parentSessionId]
             if (starter == null) {
+                releaseDrainReservation(next.parentSessionId)
                 // The parent conversation is not live (closed, or the process
                 // was restarted). Nothing can start it, and the block is
                 // surfaced as never-started on the next load rather than
@@ -502,7 +562,11 @@ object AgentJobRegistry {
             AppLogger.info(TAG, "QUEUE - tool=${next.toolUseId.take(12)} parent=${next.parentSessionId.take(8)} started=$started")
             // A parent that no longer exists takes its queued work with it;
             // move on to the next rather than stalling the whole backlog.
+            // A failed start never registers, so its claim is handed back;
+            // a successful one keeps the claim until register() consumes it
+            // (or it expires).
             if (started) startedFor.add(next.parentSessionId)
+            else releaseDrainReservation(next.parentSessionId)
         }
     }
 
@@ -540,6 +604,15 @@ object AgentJobRegistry {
         }
         if (parts.isEmpty()) return null
         return "Other sub agents in this conversation: " + parts.joinToString(", ") + "."
+    }
+
+    /** Hand back one unmaterialised drain claim of [parentSessionId]. */
+    private fun releaseDrainReservation(parentSessionId: String) {
+        synchronized(queuedDelegations) {
+            val claims = drainReservations[parentSessionId] ?: return
+            if (claims.isNotEmpty()) claims.removeAt(claims.lastIndex)
+            if (claims.isEmpty()) drainReservations.remove(parentSessionId)
+        }
     }
 
     /**

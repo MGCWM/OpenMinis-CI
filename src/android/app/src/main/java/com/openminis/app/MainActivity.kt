@@ -108,6 +108,17 @@ class MainActivity : ComponentActivity() {
     private var hasResumedFromBackground = false
 
     /**
+     * [audit-2026-12-29] The user left by choice (Home / recents / switching
+     * apps), as opposed to this activity being covered by one it launched
+     * itself (settings page, Custom Tab, file picker, …). [onUserLeaveHint]
+     * fires only for the former. The Launch Session = New Chat resume
+     * bounce in [onStart] is gated on it: returning from an external
+     * activity is a RETURN, not a launch, and must land back where the
+     * user was instead of being thrown into a fresh chat.
+     */
+    private var userLeftForBackground = false
+
+    /**
      * Bridges [OffloadPermissionManager.requestAndroidPermission] to the system
      * runtime-permission dialog. Background offload handlers suspend while
      * this launcher's callback resolves the request.
@@ -753,6 +764,15 @@ class MainActivity : ComponentActivity() {
             hasResumedFromBackground = true
             return
         }
+        // [audit-2026-12-29] Only a user-chosen departure (Home / recents)
+        // counts as a fresh activation. An onStart that merely returns
+        // from an external activity this app launched — or any other
+        // stop/start cycle the user did not initiate — must not bounce
+        // the user into a new chat. Consumed either way so a stale hint
+        // cannot fire on a later, unrelated return.
+        val userLeft = userLeftForBackground
+        userLeftForBackground = false
+        if (!userLeft) return
         val mode = getAppearancePrefs(this).getInt(KEY_LAUNCH_SESSION, 0)
         if (mode != 2) return
         val nav = navController ?: return
@@ -769,6 +789,27 @@ class MainActivity : ComponentActivity() {
      * trigger this — those are exactly the cases the FG service exists
      * to bias OOM through.
      */
+    /**
+     * [audit-2026-12-29] The user is leaving by choice (Home / recents /
+     * app switch). NOT called when an activity this app launched covers
+     * it, which is exactly the distinction [onStart]'s New Chat bounce
+     * needs. See [userLeftForBackground].
+     */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        userLeftForBackground = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // [audit-2026-12-29] A leave hint that never turned into a stop
+        // (multi-window, PiP, a quick Home-and-back before onStop) must
+        // not linger and bounce a later external-activity return. The
+        // genuine background return already consumed it in onStart,
+        // which runs before onResume.
+        userLeftForBackground = false
+    }
+
     /**
      * [FIX-261114-43] Home, Back at the root, another app on top. Presence
      * already held is kept (that is what it is for); see [windowStopped].
@@ -826,6 +867,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // [audit-2026-12-29] An explicit deep link / share is its own
+        // destination; the New Chat resume bounce in onStart must not
+        // navigate over it. A plain launcher re-tap (no data, no share)
+        // keeps the hint, so "New Chat on launch" still honours it.
+        if (intent.data != null || intent.getBooleanExtra("shared_content", false)) {
+            userLeftForBackground = false
+        }
         // T51: warm-start share — ShareReceiverActivity re-launches with
         // FLAG_ACTIVITY_CLEAR_TOP, which delivers the new intent here when
         // MainActivity is already alive. Process the buffered share before

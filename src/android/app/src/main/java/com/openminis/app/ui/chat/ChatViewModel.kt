@@ -5065,6 +5065,8 @@ class ChatViewModel(
                 // both non-empty AND present in rawDbIds.
                 val rawDbIds: Set<String> = try {
                     chatRepository.dao.loadMessages(sid).map { it.id }.toSet()
+                } catch (e: CancellationException) {
+                    throw e  // [audit-39]
                 } catch (e: Exception) {
                     Log.w(TAG, "[Compact] loadMessages for raw-id verify failed: ${e.message}")
                     emptySet()
@@ -7728,6 +7730,7 @@ class ChatViewModel(
                             agentHistory.addAll(llm)
                         }
                     } catch (t: Throwable) {
+                        if (t is CancellationException) throw t  // [audit-39]
                         Log.w(TAG, "fast-open backfill failed: ${t.message}")
                     } finally {
                         _fullHistoryPending.value = false
@@ -9533,6 +9536,8 @@ class ChatViewModel(
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e  // [audit-39] Stop must not fall through into the send
             } catch (e: Exception) {
                 Log.w(TAG, "OAuth token refresh failed: ${e.message}")
             }
@@ -10948,6 +10953,8 @@ class ChatViewModel(
                             }
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e  // [audit-39] Stop must not fall through into the send
                 } catch (e: Exception) {
                     android.util.Log.w(TAG, "OAuth token refresh failed: ${e.message}")
                 }
@@ -11423,6 +11430,8 @@ class ChatViewModel(
                             }
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e  // [audit-39] Stop must not fall through into the send
                 } catch (e: Exception) {
                     Log.w(TAG, "OAuth token refresh failed: ${e.message}")
                 }
@@ -15684,6 +15693,8 @@ class ChatViewModel(
                         finishedAllToolBlocks = allToolBlocks,
                         batch = insertBatch,
                     )
+                } catch (e: CancellationException) {
+                    throw e  // [audit-39] Stop: do not fall through and keep the loop going
                 } catch (e: Exception) {
                     Log.e(TAG, "injectQueuedPromptsAsNewTurn failed", e)
                     null
@@ -17035,9 +17046,27 @@ class ChatViewModel(
                 terminations.record(c.childId)?.jobId?.startsWith(jobIdArg) == true
         }
         if (jobIdArg.isNotEmpty()) {
-            jobs = jobs.filter { it.id == jobIdArg || it.id.startsWith(jobIdArg) }
+            // [audit-38] An exact id always wins over prefix matches, and a
+            // prefix matching several jobs must not let a mutating action
+            // (cancel above all) hit all of them: report the candidates and
+            // make the caller disambiguate. Status may list several.
+            val prefixMatches = jobs.filter { it.id.startsWith(jobIdArg) }
+            jobs = prefixMatches.filter { it.id == jobIdArg }.ifEmpty { prefixMatches }
             if (jobs.isEmpty() && !(action == "status" && interrupted.isNotEmpty())) {
                 return ToolExecutionResult(JSONObject().put("ok", false).put("error", "job_not_found").put("job_id", jobIdArg).toString(), false, toolTitle = toolTitle)
+            }
+            if (jobs.size > 1 && action in setOf("cancel", "steer", "extend")) {
+                val candidates = org.json.JSONArray()
+                for (j in jobs) candidates.put(
+                    JSONObject().put("job_id", j.id).put("title", j.title).put("state", j.state.wire),
+                )
+                return ToolExecutionResult(
+                    JSONObject().put("ok", false).put("error", "ambiguous_job_id")
+                        .put("job_id", jobIdArg).put("candidates", candidates)
+                        .put("detail", "job_id prefix matches ${jobs.size} sub agents; pass a longer prefix or the full job_id. Nothing was changed.")
+                        .toString(),
+                    false, toolTitle = toolTitle,
+                )
             }
         }
         // [T-sub-agents-steer] Course-correct a RUNNING sub agent without
@@ -17841,6 +17870,8 @@ class ChatViewModel(
                 toolTitle = toolTitle,
                 timedOut = timedOut,
             )
+        } catch (e: CancellationException) {
+            throw e  // [audit-39] a stopped tool is not an error result for the loop to continue on
         } catch (e: Exception) {
             ToolExecutionResult("Error: ${e.message}", false)
         }
@@ -17976,6 +18007,8 @@ class ChatViewModel(
                 clockMs = System::currentTimeMillis,
                 persist = ::persistBrowserArtifact,
             )
+        } catch (e: CancellationException) {
+            throw e  // [audit-39]
         } catch (e: Exception) {
             ToolExecutionResult("Error: ${e.message}", false)
         }
@@ -18005,6 +18038,16 @@ class ChatViewModel(
 
     private fun executeMemoryWriteTool(argsJson: String): ToolExecutionResult {
         val repo = memoryRepository ?: return ToolExecutionResult("Error: Memory not available", false)
+        // [audit-40] Dispatch gate mirrors the schema: helpers never see
+        // memory_write (design §4.3), so a replayed/copied call from a
+        // helper must not write long-term memory either.
+        if (isHelper) {
+            return ToolExecutionResult(
+                "memory_write is not available to sub agents: helpers have no long-term memory. " +
+                    "Report the finding to the parent agent instead.",
+                false, toolTitle = "Memory (unavailable)",
+            )
+        }
         if (!_memoryEnabled.value) {
             val msg = MEMORY_OFF_TOOL_MESSAGE
             return ToolExecutionResult(msg, false, toolTitle = "Memory (disabled)")
@@ -18026,6 +18069,12 @@ class ChatViewModel(
 
     private fun executeMemoryGetTool(argsJson: String): ToolExecutionResult {
         val repo = memoryRepository ?: return ToolExecutionResult("Error: Memory not available", false)
+        // [audit-40] Dispatch gate mirrors the schema: memory off drops
+        // memory_get too (off means not read, not just not written).
+        // Helpers keep memory_get, matching makeAgentTools.
+        if (!_memoryEnabled.value) {
+            return ToolExecutionResult(MEMORY_OFF_TOOL_MESSAGE, false, toolTitle = "Memory (disabled)")
+        }
         val result = MemoryTools.executeMemoryGet(argsJson, repo)
         val keywords = try {
             JSONObject(argsJson).optString("keywords", "")
@@ -18975,6 +19024,8 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                 imageFilePath = result.imageFilePath,
                 pageURL = result.pageURL,
             )
+        } catch (e: CancellationException) {
+            throw e  // [audit-39]
         } catch (e: Exception) {
             BrowserToolResult(text = "Error: ${e.message}", success = false)
         }
@@ -19567,6 +19618,10 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                     applyFallbackTitleFromFirstMessage("all title candidates failed")
                 }
             } catch (e: Exception) {
+                // [audit-39] A real cancellation ends title generation; a
+                // provider stream error wearing CancellationException still
+                // falls back below (same test as the inner walk).
+                if (e is CancellationException && TitleCandidates.isRealCancellation(e)) throw e
                 // [T-title-gen-fallback-first-message-android] Request error /
                 // timeout / provider failure. Log the concrete cause (was
                 // already logged, kept) and fall back to the first user message
@@ -20296,6 +20351,8 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                             }
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e  // [audit-39]
                 } catch (e: Exception) {
                     Log.w(TAG, "OAuth token refresh failed (resumeQueueAfterCancel): ${e.message}")
                 }
@@ -20834,6 +20891,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                 // other delete: rows + files + ViewModel + badges, whole tree.
                 com.openminis.app.data.session.SessionDeleter.deleteTree(context, chatRepository, sid, "empty-on-exit")
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t  // [audit-39]
                 AppLogger.warning(TAG, "cleanupIfEmptyOnExit failed for $sid: ${t.message}")
             }
         }
