@@ -6,6 +6,7 @@ import com.openminis.app.logging.AppLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -323,13 +324,27 @@ object UserAskRecoveryCoordinator {
             UserAskRecoveryAction.TIME_OUT_THEN_DELIVER -> {
                 val timed = rec.ask.resolveTimedOut() ?: rec.ask
                 if (deferredInStore) {
-                    deliverDeferredLocked(s, r, timed)?.let { deferredDone += it }
+                    // A failed write keeps its record (see deliverDeferredLocked):
+                    // the next session load retries instead of dropping the answer.
+                    try {
+                        deliverDeferredLocked(s, r, timed)?.let { deferredDone += it }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppLogger.error(TAG, "[UserAsk] DEFERRED req=${rid.take(8)} write failed, record kept for retry: ${e.javaClass.simpleName}: ${e.message}")
+                    }
                     false
                 } else deliverLocked(s, r, rec.copy(ask = timed))
             }
             UserAskRecoveryAction.DELIVER -> deliverLocked(s, r, rec)
             UserAskRecoveryAction.DELIVER_DEFERRED -> {
-                deliverDeferredLocked(s, r, UserAskCenter.asks.value[rid] ?: rec.ask)?.let { deferredDone += it }
+                try {
+                    deliverDeferredLocked(s, r, UserAskCenter.asks.value[rid] ?: rec.ask)?.let { deferredDone += it }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AppLogger.error(TAG, "[UserAsk] DEFERRED req=${rid.take(8)} write failed, record kept for retry: ${e.javaClass.simpleName}: ${e.message}")
+                }
                 false
             }
         }
@@ -421,10 +436,14 @@ object UserAskRecoveryCoordinator {
      * answer, send it as the user's next message (iOS deliverDeferred).
      * Exactly once per ask.
      */
+    /** Write-failure retries per deferred ask, so a transient DB error cannot spin forever. */
+    private val deferredRetries = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
     suspend fun deliverDeferred(requestId: String) {
         val s = store ?: return
         val r = repo ?: return
         var done: UserAskDeferredDelivery? = null
+        var failed = false
         mutex.withLock {
             val ask = UserAskCenter.asks.value[requestId] ?: s.record(requestId)?.ask ?: return
             done = try {
@@ -432,35 +451,70 @@ object UserAskRecoveryCoordinator {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                AppLogger.error(TAG, "[UserAsk] DEFERRED deliver req=${requestId.take(8)} failed, record dropped: ${e.javaClass.simpleName}: ${e.message}")
-                runCatching { s.remove(requestId) }
+                // The record is KEPT: the answer exists nowhere else until the
+                // transcript write lands. Retry with backoff below; if the
+                // process dies first, the next session load retries from the
+                // record (DELIVER_DEFERRED).
+                AppLogger.error(TAG, "[UserAsk] DEFERRED deliver req=${requestId.take(8)} failed, record kept for retry: ${e.javaClass.simpleName}: ${e.message}")
+                failed = true
                 null
             }
         }
+        if (failed) {
+            val attempt = deferredRetries.merge(requestId, 1, Int::plus) ?: 1
+            if (attempt <= MAX_DEFERRED_RETRIES) {
+                scope.launch {
+                    delay(DEFERRED_RETRY_BASE_MS shl (attempt - 1))
+                    deliverDeferred(requestId)
+                }
+            } else {
+                AppLogger.error(TAG, "[UserAsk] DEFERRED req=${requestId.take(8)} still failing after $MAX_DEFERRED_RETRIES retries; record kept for next load")
+                deferredRetries.remove(requestId)
+            }
+            return
+        }
+        deferredRetries.remove(requestId)
         done?.let { onDeferredDelivered?.invoke(it) }
     }
 
+    private const val MAX_DEFERRED_RETRIES = 5
+    private const val DEFERRED_RETRY_BASE_MS = 5_000L
+
     private suspend fun deliverDeferredLocked(s: UserAskRecords, r: UserAskTranscript, ask: PendingAsk): UserAskDeferredDelivery? {
         if (!ask.deferred || !ask.state.isTerminal || ask.consumed) return null
+        // A live ask already consumed by an earlier delivery: nothing to redo.
+        // (All deliveries run under [mutex], so this check cannot race one.)
+        if (UserAskCenter.asks.value[ask.requestId]?.consumed == true) return null
         // [FIX-261125-UA] Marked as a deferred card's late result (see
         // UserAskDeferred.filledResult), in the store and in memory alike.
         val json = UserAskDeferred.filledResult(ask.resultJson ?: return null, UserAskDeferred.sendsAnswer(ask))
-        // Read before consuming: a consumed ask's record is removed at once.
         val rec = s.record(ask.requestId)
-        // First caller wins: the live ask is marked consumed, a recovered one
-        // loses its record (both under the mutex).
-        if (UserAskCenter.asks.value[ask.requestId] != null && !UserAskCenter.markDeferredConsumed(ask.requestId)) return null
-        s.remove(ask.requestId)
         val sid = ask.sessionId
         if (isDraftId(sid) || !r.sessionExists(sid)) {
+            // Permanent: nowhere to write to. Consume + drop, as before.
+            UserAskCenter.markDeferredConsumed(ask.requestId)
+            s.remove(ask.requestId)
             AppLogger.info(TAG, "[UserAsk] DEFERRED req=${ask.requestId.take(8)} dropped: session ${sid.take(8)} does not exist")
             return null
         }
+        // Persist the terminal ask BEFORE writing, so a process death between
+        // here and the write still recovers the answer from the record.
+        if (rec != null) runCatching { s.save(rec.copy(ask = ask.copy(consumed = false))) }
+        // Write FIRST, consume/remove only after it lands. The old order
+        // consumed and deleted the record up front, so a transient DB failure
+        // in replaceToolResult/deliverLocked lost the answer for good.
+        // Rewriting the same result is idempotent, so a retry is safe.
         if (!r.replaceToolResult(sid, ask.toolCallId, json)) {
             // Its `deferred` result never reached the store (killed before the
             // batch was written): write the answer as the call's result instead.
+            // deliverLocked removes the record itself once its append lands.
             if (rec != null) deliverLocked(s, r, rec.copy(ask = ask.copy(consumed = false, resultJson = json)))
         }
+        // The answer is in the transcript now: consume + drop the record.
+        // (markDeferredConsumed also removes the record via onAskChanged;
+        // the explicit remove covers a recovered ask with no live entry.)
+        UserAskCenter.markDeferredConsumed(ask.requestId)
+        s.remove(ask.requestId)
         val message = if (UserAskDeferred.sendsAnswer(ask)) UserAskDeferred.answerMessage(ask) else null
         AppLogger.info(
             TAG,

@@ -349,12 +349,17 @@ class AnthropicProvider internal constructor(
                     }
                     "content_block_stop" -> {
                         if (currentToolId != null && currentToolName != null) {
+                            // Non-blank arguments must be one complete JSON
+                            // object; truncated/unparseable args fail the
+                            // stream instead of running as {} (same rule as
+                            // closeUnterminatedTool). Blank stays {} for
+                            // genuinely argument-less tools.
                             val args = if (toolInputBuffer.isEmpty() && currentToolStartInput != null) {
                                 currentToolStartInput!!
-                            } else try {
-                                JSONObject(toolInputBuffer.toString())
-                            } catch (_: Exception) {
-                                JSONObject()
+                            } else {
+                                com.openminis.app.provider.parseToolCallArgs(
+                                    toolInputBuffer.toString(), currentToolName!!,
+                                )
                             }
                             android.util.Log.d("ToolChain[Provider]", "→ ToolCallComplete id=$currentToolId name=$currentToolName args=${args.toString().take(300)}")
                             send(LLMStreamChunk.ToolCallComplete(currentToolId!!, currentToolName!!, args))

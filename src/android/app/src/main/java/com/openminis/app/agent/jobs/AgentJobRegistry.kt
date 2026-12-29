@@ -13,6 +13,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -42,9 +43,13 @@ import java.util.UUID
 // the child ViewModel and awaits its `isStreaming` flow directly, so job
 // closure is explicit and does not depend on which session is on screen.
 //
-// Threading: all mutation happens on the main thread (callers are the agent
-// loop's Main hops, Compose, and the RPC layer's Main dispatch). Reads via the
-// StateFlow are safe from anywhere.
+// Threading: MOST mutation happens on the main thread, but not all — the
+// budget watcher finishes jobs from another dispatcher and races a user Stop
+// (see [AgentJobRegistry.cancel]). Every [_jobs] write therefore goes
+// through the CAS [AgentJobRegistry.update] / `StateFlow.update`, and the
+// hook maps are concurrent: the terminal transition is claimed atomically
+// and only the claim winner runs hooks/callbacks, so a finish can never
+// double-fire however its callers interleave.
 
 enum class AgentJobOrigin { TOOL, CLI, SHORTCUT, SCHEDULED }
 
@@ -220,11 +225,11 @@ object AgentJobRegistry {
     val completions: SharedFlow<AgentJobCompletion> = _completions.asSharedFlow()
 
     /** Registered by the producer at [markRunning]: how to stop this job's run. */
-    private val cancelHooks = HashMap<String, () -> Unit>()
+    private val cancelHooks = java.util.concurrent.ConcurrentHashMap<String, () -> Unit>()
     /** [T-p2-background-helper] Runs once when the job closes (any terminal
      *  state), BEFORE `then` is dispatched — the delegate_task runner uses it
      *  to write the final payload into the parent's tool block. */
-    private val completionHooks = HashMap<String, (AgentJob) -> Unit>()
+    private val completionHooks = java.util.concurrent.ConcurrentHashMap<String, (AgentJob) -> Unit>()
 
     /**
      * [T-p2-agent-series] How `then = FollowUpParent` reaches the parent
@@ -263,7 +268,7 @@ object AgentJobRegistry {
             trigger = trigger, target = target, prompt = prompt, then = resolvedThen,
             agentName = agentName, runSessionId = runSessionId, wasResumed = wasResumed,
         )
-        _jobs.value = _jobs.value + (job.id to job)
+        _jobs.update { it + (job.id to job) }
         AppLogger.info(TAG, "REGISTER ${job.logLabel} then=$resolvedThen")
         return job
     }
@@ -553,11 +558,50 @@ object AgentJobRegistry {
         drainQueuedDelegations()
     }
 
+    /**
+     * Atomic read-modify-write of one job (CAS loop via `StateFlow.update`).
+     * [f] may run more than once under contention and must stay pure — every
+     * caller is a `copy(...)`. Returns the snapshot this call installed, or
+     * null when the job does not exist.
+     */
     private fun update(jobId: String, f: (AgentJob) -> AgentJob): AgentJob? {
-        val cur = _jobs.value[jobId] ?: return null
-        val next = f(cur)
-        _jobs.value = _jobs.value + (jobId to next)
-        return next
+        var installed: AgentJob? = null
+        _jobs.update { jobs ->
+            val cur = jobs[jobId]
+            if (cur == null) {
+                installed = null
+                jobs
+            } else {
+                val next = f(cur)
+                installed = next
+                jobs + (jobId to next)
+            }
+        }
+        return installed
+    }
+
+    /**
+     * Atomically claim the terminal transition of [jobId]: exactly one
+     * caller (budget watcher, user Stop, runner completion, …) gets the
+     * finished snapshot back; everyone else gets null and must not run
+     * hooks, callbacks or the completion emission.
+     */
+    private fun claimFinish(jobId: String, state: AgentJobState, result: String?): AgentJob? {
+        var claimed: AgentJob? = null
+        _jobs.update { jobs ->
+            val cur = jobs[jobId]
+            if (cur == null || !cur.isActive) {
+                claimed = null
+                jobs
+            } else {
+                val next = cur.copy(
+                    state = state, finishedAtMs = System.currentTimeMillis(), resultText = result,
+                )
+                claimed = next
+                jobs + (jobId to next)
+            }
+        }
+        return claimed
     }
 
     fun setTierUsed(jobId: String, tier: String) { update(jobId) { it.copy(tierUsed = tier) } }
@@ -585,15 +629,20 @@ object AgentJobRegistry {
 
     /** The producer has started the run in [sessionId]. [onCancel] stops it. */
     fun markRunning(jobId: String, sessionId: String?, onCancel: (() -> Unit)? = null) {
+        var transitioned = false
         val job = update(jobId) {
-            it.copy(
+            // A Stop that landed before the run started already closed this
+            // job; resurrecting it to RUNNING would strand it active forever
+            // (its finish already fired).
+            if (!it.isActive) { transitioned = false; it } else { transitioned = true; it.copy(
                 state = AgentJobState.RUNNING,
                 startedAtMs = it.startedAtMs ?: System.currentTimeMillis(),
                 firedCount = it.firedCount + 1,
                 runSessionId = sessionId ?: it.runSessionId,
                 remaining = it.remaining?.let { r -> maxOf(0, r - 1) },
-            )
+            ) }
         } ?: return
+        if (!transitioned) return
         if (onCancel != null) cancelHooks[jobId] = onCancel
         AppLogger.info(TAG, "RUNNING ${job.logLabel} session=${sessionId?.take(8) ?: "nil"} fired=${job.firedCount}")
     }
@@ -646,13 +695,13 @@ object AgentJobRegistry {
 
     fun missedSteersFor(jobId: String): List<String> = missedSteers[jobId].orEmpty().toList()
 
-    /** Close a job. Idempotent; emits exactly one [AgentJobCompletion]. */
-    fun finish(jobId: String, state: AgentJobState, result: String?) {
-        val cur = _jobs.value[jobId] ?: return
-        if (!cur.isActive) return
-        val job = update(jobId) {
-            it.copy(state = state, finishedAtMs = System.currentTimeMillis(), resultText = result)
-        } ?: return
+    /**
+     * Close a job. Idempotent; emits exactly one [AgentJobCompletion].
+     * Returns true only for the caller that claimed the terminal transition
+     * (and therefore ran the hooks/callback); concurrent losers get false.
+     */
+    fun finish(jobId: String, state: AgentJobState, result: String?): Boolean {
+        val job = claimFinish(jobId, state, result) ?: return false
         cancelHooks.remove(jobId)
         steerHooks.remove(jobId)
         // [T-android-browser-tab-ownership] Release before the completion hook
@@ -680,6 +729,7 @@ object AgentJobRegistry {
         _completions.tryEmit(AgentJobCompletion(jobId, state, dependents))
         // [T-sub-agents-queue] A slot just freed.
         drainQueuedDelegations()
+        return true
     }
 
     /** Cancel one job: runs its cancel hook (stops the child loop) then closes it. */
@@ -694,8 +744,11 @@ object AgentJobRegistry {
         // reported as "done" (device run 15:13). finish() is idempotent; with
         // the terminal state written first the watcher's write is a no-op.
         val hook = cancelHooks.remove(jobId)
-        finish(jobId, AgentJobState.CANCELLED, null)
-        hook?.let { runCatching { it() } }
+        // Only the transition winner stops the child: if the run already
+        // finished on its own, its hook is stale and must not fire.
+        if (finish(jobId, AgentJobState.CANCELLED, null)) {
+            hook?.let { runCatching { it() } }
+        }
     }
 
     fun cancelByLabel(label: String, reason: String) {
@@ -804,7 +857,7 @@ object AgentJobRegistry {
     /** Drop terminal jobs so the map does not grow without bound. */
     fun pruneFinished(olderThanMs: Long = 3_600_000L) {
         val cutoff = System.currentTimeMillis() - olderThanMs
-        _jobs.value = _jobs.value.filterValues { it.isActive || (it.finishedAtMs ?: it.createdAtMs) >= cutoff }
+        _jobs.update { jobs -> jobs.filterValues { it.isActive || (it.finishedAtMs ?: it.createdAtMs) >= cutoff } }
     }
 
     /** Test hook. */

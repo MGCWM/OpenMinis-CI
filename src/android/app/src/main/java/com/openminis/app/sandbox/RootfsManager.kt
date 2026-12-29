@@ -117,20 +117,32 @@ class RootfsManager private constructor(private val context: Context) {
                 val progressStream = ProgressInputStream(rawAsset, assetTotal) { fraction ->
                     _installState.value = RootfsInstallState.Extracting(fraction)
                 }
-                if (assetName.endsWith(".gz")) {
+                val entryCount = if (assetName.endsWith(".gz")) {
                     GZIPInputStream(progressStream).use { gzipStream ->
                         extractTar(gzipStream, rootfsDir)
                     }
                 } else {
                     extractTar(progressStream, rootfsDir)
                 }
+                // Integrity gate: a truncated/corrupt archive must never be
+                // marked installed (extractTar already throws on partial
+                // headers/data and path escapes; this catches an archive
+                // that ends cleanly but is not a Ubuntu rootfs).
+                // etc/os-release is a symlink to ../usr/lib/os-release and
+                // symlink materialization can fail on app-private storage,
+                // so accept either location as the Ubuntu marker.
+                val osRelease = File(rootfsDir, "etc/os-release").isFile ||
+                    File(rootfsDir, "usr/lib/os-release").isFile
+                if (entryCount == 0 || !osRelease) {
+                    throw java.io.IOException(
+                        "Rootfs archive failed integrity check: $entryCount entries, " +
+                            "os-release ${if (osRelease) "present" else "missing"}"
+                    )
+                }
             }
 
             _installState.value = RootfsInstallState.Finalizing
 
-            // Write arch marker
-            archFile.writeText(ARCH)
-            distroFile.writeText(DISTRO)
             configureUbuntuGuest()
             deleteLegacyAlpineRootfs()
 
@@ -151,6 +163,12 @@ class RootfsManager private constructor(private val context: Context) {
 
             // Write resolv.conf from system DNS (fallback to 8.8.8.8)
             refreshDns()
+
+            // Markers last: isInstalled must only turn true once extraction
+            // and finalization have fully succeeded, so a failed install is
+            // retried from scratch instead of being trusted forever.
+            archFile.writeText(ARCH)
+            distroFile.writeText(DISTRO)
 
             // Flag a fresh install so MirrorSpeedTestViewModel.autoDetectOnceIfNeeded()
             // picks the fastest mirror for each category on first boot.
@@ -794,12 +812,59 @@ class RootfsManager private constructor(private val context: Context) {
      * Handles regular files, directories, and symlinks.
      * Does not depend on any external library.
      */
-    internal fun extractTar(input: InputStream, targetDir: File) {
+    /**
+     * Resolve a tar entry name inside [base]. `.`/`..` segments are folded
+     * lexically; a name that would escape [base] (leading `../`, or `a/../../`)
+     * throws instead of writing outside the rootfs. Absolute names are taken
+     * as rootfs-relative, as tar extraction conventionally does. Returns
+     * [base] itself for the archive's own `./` root entry.
+     */
+    internal fun resolveTarEntry(base: File, fullName: String): File {
+        val stack = mutableListOf<String>()
+        for (part in fullName.split('/')) {
+            when (part) {
+                "", "." -> Unit
+                ".." -> {
+                    if (stack.isEmpty()) {
+                        throw java.io.IOException("Tar entry escapes target directory: $fullName")
+                    }
+                    stack.removeAt(stack.lastIndex)
+                }
+                else -> stack.add(part)
+            }
+        }
+        if (stack.isEmpty()) return base
+        return File(base, stack.joinToString("/"))
+    }
+
+    /**
+     * True when [file]'s parent chain, after resolving any symlinks already
+     * extracted, still lands inside [base]. Guards against a tar that plants
+     * a symlink and then writes through it to a host path. The final
+     * component is not resolved: replacing a symlink itself is fine.
+     */
+    private fun parentStaysInBase(base: File, file: File): Boolean {
+        val parent = file.parentFile ?: return true
+        val canonicalParent = parent.canonicalFile
+        val canonicalBase = base.canonicalFile
+        return canonicalParent == canonicalBase ||
+            canonicalParent.path.startsWith(canonicalBase.path + File.separator)
+    }
+
+    internal fun extractTar(input: InputStream, targetDir: File): Int {
+        val base = targetDir.canonicalFile
+        base.mkdirs()
         val header = ByteArray(512)
+        var entries = 0
 
         while (true) {
             val bytesRead = readFully(input, header)
-            if (bytesRead < 512) break
+            if (bytesRead == 0) break // clean EOF at a header boundary
+            if (bytesRead < 512) {
+                throw java.io.IOException(
+                    "Truncated tar archive: partial header ($bytesRead of 512 bytes) after $entries entries"
+                )
+            }
 
             // Check for end-of-archive (two consecutive zero blocks)
             if (header.all { it == 0.toByte() }) break
@@ -815,14 +880,28 @@ class RootfsManager private constructor(private val context: Context) {
             val prefix = extractString(header, 345, 155)
             val fullName = if (prefix.isNotEmpty()) "$prefix/$name" else name
 
-            if (fullName.isEmpty()) break
-
-            val size = sizeOctal.trim().toLongOrNull(8) ?: 0L
-            val outFile = File(targetDir, fullName)
+            if (fullName.isEmpty()) {
+                throw java.io.IOException("Corrupt tar archive: entry with empty name after $entries entries")
+            }
+            if (header[124].toInt() and 0x80 != 0) {
+                throw java.io.IOException("Unsupported tar entry size encoding (base-256) for $fullName")
+            }
+            val sizeText = sizeOctal.trim().trim('\u0000')
+            val size = if (sizeText.isEmpty()) 0L else sizeText.toLongOrNull(8)
+                ?: throw java.io.IOException("Corrupt tar archive: unparseable size '$sizeText' for $fullName")
+            if (size < 0) {
+                throw java.io.IOException("Corrupt tar archive: negative size $size for $fullName")
+            }
+            val outFile = resolveTarEntry(base, fullName)
+            if (outFile != base && !parentStaysInBase(base, outFile)) {
+                throw java.io.IOException("Tar entry escapes target directory via symlink: $fullName")
+            }
+            entries++
 
             when (typeFlag) {
                 '5', 'D' -> {
-                    // Directory
+                    // Directory (outFile may be base itself for "./")
+                    if (Files.isSymbolicLink(outFile.toPath())) outFile.delete()
                     outFile.mkdirs()
                 }
                 '2' -> {
@@ -831,18 +910,28 @@ class RootfsManager private constructor(private val context: Context) {
                     // /etc/ssl/certs hash names still resolve (otherwise apt/curl
                     // report "no valid CA chain").
                     outFile.parentFile?.mkdirs()
-                    if (outFile.exists()) outFile.delete()
+                    if (outFile.exists() || Files.isSymbolicLink(outFile.toPath())) outFile.delete()
                     val linkPath = Paths.get(linkName)
                     try {
                         Files.createSymbolicLink(outFile.toPath(), linkPath)
                     } catch (_: Exception) {
                         val dest = if (linkPath.isAbsolute) {
-                            File(targetDir, linkPath.toString().trimStart('/'))
+                            // Guest-absolute target maps back into the rootfs.
+                            resolveTarEntry(base, linkName.trimStart('/'))
                         } else {
-                            File(outFile.parentFile, linkName)
+                            // Relative target must stay inside the rootfs too;
+                            // never copy a host file into the guest.
+                            val parentRel = outFile.parentFile?.relativeToOrNull(base)?.path.orEmpty()
+                            try {
+                                resolveTarEntry(base, if (parentRel.isEmpty()) linkName else "$parentRel/$linkName")
+                            } catch (_: java.io.IOException) {
+                                null
+                            }
                         }
                         try {
-                            if (dest.exists() && dest.isFile) {
+                            if (dest != null && dest.exists() && dest.isFile &&
+                                dest.canonicalFile.path.startsWith(base.path + File.separator)
+                            ) {
                                 dest.copyTo(outFile, overwrite = true)
                             } else {
                                 Log.w(TAG, "Failed to create symlink: $fullName -> $linkName")
@@ -853,7 +942,9 @@ class RootfsManager private constructor(private val context: Context) {
                     }
                 }
                 '0', '\u0000' -> {
-                    // Regular file (type '0' or null/legacy)
+                    // Regular file (type '0' or null/legacy). Never write
+                    // through a pre-existing symlink at the target path.
+                    if (Files.isSymbolicLink(outFile.toPath())) outFile.delete()
                     outFile.parentFile?.mkdirs()
                     outFile.outputStream().use { output ->
                         var remaining = size
@@ -861,7 +952,12 @@ class RootfsManager private constructor(private val context: Context) {
                         while (remaining > 0) {
                             val toRead = minOf(buf.size.toLong(), remaining).toInt()
                             val n = input.read(buf, 0, toRead)
-                            if (n < 0) break
+                            if (n < 0) {
+                                throw java.io.IOException(
+                                    "Truncated tar archive: $fullName ended ${remaining} bytes early"
+                                )
+                            }
+                            if (n == 0) continue
                             output.write(buf, 0, n)
                             remaining -= n
                         }
@@ -878,10 +974,14 @@ class RootfsManager private constructor(private val context: Context) {
                     continue // Already consumed data + padding
                 }
                 '1' -> {
-                    // Hard link — create a copy
+                    // Hard link — create a copy. Target must resolve inside
+                    // the rootfs; never copy a host file into the guest.
                     outFile.parentFile?.mkdirs()
-                    val linkTarget = File(targetDir, linkName)
-                    if (linkTarget.exists()) {
+                    if (Files.isSymbolicLink(outFile.toPath())) outFile.delete()
+                    val linkTarget = resolveTarEntry(base, linkName.trimStart('/'))
+                    if (linkTarget.exists() && linkTarget.isFile &&
+                        linkTarget.canonicalFile.path.startsWith(base.path + File.separator)
+                    ) {
                         linkTarget.copyTo(outFile, overwrite = true)
                     }
                 }
@@ -896,6 +996,12 @@ class RootfsManager private constructor(private val context: Context) {
                 skipFully(input, blocks)
             }
         }
+        // Drain to EOF: for a .tar.gz this forces GZIPInputStream to verify
+        // its CRC/length trailer, so a gzip stream truncated after the tar
+        // end-of-archive marker still fails instead of installing silently.
+        val drain = ByteArray(8192)
+        while (input.read(drain) >= 0) { /* discard */ }
+        return entries
     }
 
     internal fun extractString(header: ByteArray, offset: Int, length: Int): String {
@@ -924,7 +1030,10 @@ class RootfsManager private constructor(private val context: Context) {
         while (remaining > 0) {
             val toRead = minOf(buf.size.toLong(), remaining).toInt()
             val n = input.read(buf, 0, toRead)
-            if (n < 0) break
+            if (n < 0) {
+                throw java.io.IOException("Truncated tar archive: EOF with $remaining bytes left to skip")
+            }
+            if (n == 0) continue
             remaining -= n
         }
     }

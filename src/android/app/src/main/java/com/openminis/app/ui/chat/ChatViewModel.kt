@@ -92,6 +92,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -6085,7 +6086,7 @@ class ChatViewModel(
                 TAG,
                 "[Compact] Splitting ${messages.size} messages into ${firstHalf.size} + ${secondHalf.size} (depth=$depth)",
             )
-            val summary1 = generateCompactSummaryWithSplitting(firstHalf, null, depth + 1)
+            val summary1 = generateCompactSummaryWithSplitting(firstHalf, previousSummary, depth + 1)
             val summary2 = generateCompactSummaryWithSplitting(secondHalf, null, depth + 1)
             // Join the partials textually — the caller stores a single summary
             // string, so segmentation stays invisible downstream.
@@ -6626,6 +6627,13 @@ class ChatViewModel(
      */
     private suspend fun awaitCompaction(): Boolean =
         kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+            // [fix53] Stop cancels the waiting turn (streamJob), but the
+            // compaction itself runs as an independent compactJob: without
+            // this it kept going, wrote its marker, and kicked the queue
+            // drain after the user stopped. compactAll rejects instantly
+            // when a compaction is already in flight, so a waiter that
+            // resumes immediately never reaches this handler.
+            cont.invokeOnCancellation { cancelCompact() }
             var resumed = false
             compactAll(allowDuringProcessing = true) { ok ->
                 // compactAll guarantees exactly one callback, but guard anyway:
@@ -9275,7 +9283,7 @@ class ChatViewModel(
         val retainedHead = messages.subList(0, keepThrough + 1).map { m ->
             if (m.id == messageId && m.isQueued) {
                 m.queuedPromptId?.let { pid ->
-                    _promptQueue.value = _promptQueue.value.filterNot { it.id == pid }
+                    _promptQueue.update { q -> q.filterNot { it.id == pid } }
                 }
                 m.copy(isQueued = false, queuedPromptId = null)
             } else m
@@ -9385,7 +9393,7 @@ class ChatViewModel(
         val retainedHead = messages.subList(0, cutFrom)
         for (m in deletedMessages) {
             m.queuedPromptId?.let { pid ->
-                _promptQueue.value = _promptQueue.value.filterNot { it.id == pid }
+                _promptQueue.update { q -> q.filterNot { it.id == pid } }
             }
         }
         _messages.value = retainedHead
@@ -9907,12 +9915,12 @@ class ChatViewModel(
         prompt.scheduledTaskId?.let { taskId ->
             val superseded = QueuedPromptBatching.supersededBy(_promptQueue.value, taskId).toSet()
             if (superseded.isNotEmpty()) {
-                _promptQueue.value = _promptQueue.value.filterNot { it.id in superseded }
-                _messages.value = _messages.value.filterNot { it.queuedPromptId in superseded }
+                _promptQueue.update { q -> q.filterNot { it.id in superseded } }
+                _messages.update { m -> m.filterNot { it.queuedPromptId in superseded } }
                 Log.i(TAG, "Scheduled task $taskId fired again before delivery — replaced ${superseded.size} older queued fire(s)")
             }
         }
-        _promptQueue.value = _promptQueue.value + prompt
+        _promptQueue.update { it + prompt }
 
         val attachmentNames = pendingAttachments.map { it.fileName }
         val imageUris = pendingAttachments.filter { it.isImage }.map { it.uri }
@@ -9927,15 +9935,15 @@ class ChatViewModel(
             isQueued = true,
             queuedPromptId = prompt.id,
         )
-        _messages.value = _messages.value + chatMsg
+        _messages.update { it + chatMsg }
         if (PromptAttachments.clearsComposer(ownsComposer)) clearAttachments()
         Log.i(TAG, "Enqueued prompt (${trimmed.length}ch, ${pendingAttachments.size} attachments, origin=$origin), queue=${_promptQueue.value.size}")
     }
 
     /** Remove a queued prompt and its chat message by prompt id. */
     fun removeQueuedPrompt(promptId: String) {
-        _promptQueue.value = _promptQueue.value.filterNot { it.id == promptId }
-        _messages.value = _messages.value.filterNot { it.queuedPromptId == promptId }
+        _promptQueue.update { q -> q.filterNot { it.id == promptId } }
+        _messages.update { m -> m.filterNot { it.queuedPromptId == promptId } }
     }
 
     /** Withdraw a queued message before it gets injected into the agent loop. */
@@ -9943,8 +9951,8 @@ class ChatViewModel(
         val msg = _messages.value.firstOrNull { it.id == messageId } ?: return
         if (!msg.isQueued) return
         val pid = msg.queuedPromptId ?: return
-        _promptQueue.value = _promptQueue.value.filterNot { it.id == pid }
-        _messages.value = _messages.value.filterNot { it.id == messageId }
+        _promptQueue.update { q -> q.filterNot { it.id == pid } }
+        _messages.update { m -> m.filterNot { it.id == messageId } }
         Log.i(TAG, "Withdrew queued message, queue=${_promptQueue.value.size}")
     }
 
@@ -10080,7 +10088,7 @@ class ChatViewModel(
                 TAG_STREAM,
                 "injectQueuedPromptsAsNewTurn: ${queued.size} queued prompt(s) produced no content, skipping",
             )
-            _promptQueue.value = _promptQueue.value.filterNot { it.id in queuedIds }
+            _promptQueue.update { q -> q.filterNot { it.id in queuedIds } }
             return null
         }
 
@@ -10118,7 +10126,7 @@ class ChatViewModel(
         // [T-queue-dequeue-after-persist] Dequeue only now that the row exists,
         // with no suspension point in between. Filter by id rather than
         // emptying: a prompt enqueued during the window above stays queued.
-        _promptQueue.value = _promptQueue.value.filterNot { it.id in queuedIds }
+        _promptQueue.update { q -> q.filterNot { it.id in queuedIds } }
         agentHistory.add(
             ChatAttachmentIngest.queuedHistoryMessage(
                 userText = userText,
@@ -10223,8 +10231,8 @@ class ChatViewModel(
         }
         if (stale.isEmpty()) return
         val staleIds = stale.map { it.id }.toSet()
-        _promptQueue.value = _promptQueue.value.filterNot { it.id in staleIds }
-        _messages.value = _messages.value.filterNot { it.queuedPromptId in staleIds }
+        _promptQueue.update { q -> q.filterNot { it.id in staleIds } }
+        _messages.update { m -> m.filterNot { it.queuedPromptId in staleIds } }
         AppLogger.info(TAG_STREAM, "[fix48] withdrew ${stale.size} consumed job card(s) before feeding")
     }
 
@@ -10291,7 +10299,7 @@ class ChatViewModel(
             )
             val drainSentTime = userPromptSentTime(sid, userText)  // [FIX-261029-09]
             val drainedRow = chatRepository.appendMessage(sid, "user", userPartsJson, sentTime = drainSentTime)
-            _promptQueue.value = _promptQueue.value.filterNot { it.id in queuedIds }
+            _promptQueue.update { q -> q.filterNot { it.id in queuedIds } }
             // Flip isQueued=false on corresponding chat messages so they render as sent.
             // T189: also clear queuedPromptId so a later retry of this bubble
             // doesn't try to drop a phantom queue entry (and so the field state
@@ -10716,6 +10724,7 @@ class ChatViewModel(
         // setup: a Stop during the deferred context check below must still be
         // seen by this send (it used to be reset after that point).
         sendIngestStopped.set(false)
+        val mySendGeneration = sendGeneration.incrementAndGet()
 
         // [T-android-thinking-indicator-linger] Invariant sweep: a fresh send
         // only reaches here when no turn is streaming (the _isStreaming guard
@@ -10954,6 +10963,18 @@ class ChatViewModel(
                 else "$prefix\n\n${baseSystemPrompt ?: ""}"
             } else baseSystemPrompt
 
+            // [fix53] Stop may have landed during persist/OAuth/prompt
+            // setup (after the ingest check): cancelStream cleared
+            // _isStreaming and bumped the generation. Launching anyway
+            // would run a turn the user stopped, unclaimed, and a fresh
+            // send in between would have its streamJob overwritten. The
+            // user message is already persisted, so just don't start.
+            if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                AppLogger.info(TAG_STREAM, "send stopped during setup - not launching streamJob")
+                _canResume.value = false
+                return@launch
+            }
+            _isStreaming.value = true
             // Start agent loop with fallback. _isStreaming was set synchronously at top.
             streamLaunched = true
             // [T-new-limits] A sub agent child never takes a session slot;
@@ -19103,6 +19124,11 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
      * message would still go out after the copy, with nothing showing a run.
      */
     private val sendIngestStopped = java.util.concurrent.atomic.AtomicBoolean(false)
+    // [fix53] Send-setup generation: bumped by each send claim and by
+    // cancelStream, so a setup that was stopped (and possibly superseded
+    // by a fresh send, which resets sendIngestStopped) can tell at
+    // streamJob launch time that it no longer owns the turn.
+    private val sendGeneration = java.util.concurrent.atomic.AtomicInteger(0)
 
     /**
      * Compute a unique-on-disk filename inside [dir] for [original]. Strips
@@ -19895,6 +19921,8 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
         // [FIX-261121-01] A send still storing its attachments has no
         // streamJob yet: this is what stops it.
         if (wasStreaming && streamJob?.isActive != true) sendIngestStopped.set(true)
+        // [fix53] Invalidate any send still in setup (see sendGeneration).
+        if (wasStreaming) sendGeneration.incrementAndGet()
         streamJob?.cancel()
         _isStreaming.value = false
         // T-streaming-side-channel: flush any in-flight delta back into the
