@@ -1905,10 +1905,10 @@
     <string name="slash_thinking_subtitle">思考 %1$s — 點擊切換</string>
     <string name="slash_thinking_unsupported">目前模型不支援</string>
     <string name="slash_clear_subtitle">清除這個工作階段中的所有訊息</string>
-    <string name="thinking_level_off">關閉</string>
-    <string name="thinking_level_low">低</string>
-    <string name="thinking_level_medium">中</string>
-    <string name="thinking_level_high">高</string>
+    <string name="thinking_level_off">off</string>
+    <string name="thinking_level_low">low</string>
+    <string name="thinking_level_medium">medium</string>
+    <string name="thinking_level_high">high</string>
     <string name="thinking_level_max">max</string>
     <string name="thinking_level_xhigh">xhigh</string>
     <string name="thinking_level_ultra">ultra</string>

@@ -1945,10 +1945,10 @@
     <string name="slash_thinking_subtitle">思考 %1$s — 点击切换</string>
     <string name="slash_thinking_unsupported">当前模型不支持</string>
     <string name="slash_clear_subtitle">清空当前会话的所有消息</string>
-    <string name="thinking_level_off">关闭</string>
-    <string name="thinking_level_low">低</string>
-    <string name="thinking_level_medium">中</string>
-    <string name="thinking_level_high">高</string>
+    <string name="thinking_level_off">off</string>
+    <string name="thinking_level_low">low</string>
+    <string name="thinking_level_medium">medium</string>
+    <string name="thinking_level_high">high</string>
     <string name="thinking_level_max">max</string>
     <string name="thinking_level_xhigh">xhigh</string>
     <string name="thinking_level_ultra">ultra</string>
