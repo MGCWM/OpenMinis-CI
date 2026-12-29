@@ -1,20 +1,20 @@
 {
   "_readme": "机器可读仪表盘。开工前读这个，干完用 scripts/collab/state.sh 更新。不要手改格式。",
-  "updated_at": "2026-12-29T18:23:18+08:00",
+  "updated_at": "2026-12-30T00:45:05+08:00",
   "updated_by": "htch-runtime",
   "branch": "tall2",
-  "head_commit": "5733453",
-  "head_subject": "fix(chat): fix61 — collapse stale job cards into one summary",
+  "head_commit": "050206f",
+  "head_subject": "fix(ui): all thinking level labels English (off/low/medium/high)",
   "version": {
     "versionCode": 1600,
     "versionName": "1.16-ubuntu"
   },
   "latest_artifact": {
-    "file": "MinisUbuntu_1.16-ubuntu-fix61_ci.apk",
-    "md5": "cb2f6c630e53ffa89f6b72dc46e5ff1b",
+    "file": "MinisUbuntu_1.16-ubuntu-fix62_ci.apk",
+    "md5": "432ca8a88ec1c48a135b0ef2d829a560",
     "size_bytes": 89237672,
     "built_from_commit": "9870392",
-    "ci_run": 52496394138,
+    "ci_run": 52563922059,
     "verified_on_device": true,
     "ci_conclusion": "success",
     "signature_sha256": "5882d70f98722fe1834d4b8d05c45d8ee742d1aea89022d7418335c811cfb9c5"
@@ -25,7 +25,7 @@
     "note": "openssl 验证过的真实证书；subject=CN=MGCWM OpenMinis Android。67740d38 是手写解析算错的假指纹"
   },
   "working_state": {
-    "in_progress": "fix61: stale job cards collapse into summary. T1/T9/T2 device PASS on fix60.",
+    "in_progress": "fix62: thinking labels English. fix61 device PASS.",
     "blocked": null,
     "next_up": [
       "可选深测: 默认路由切非直连后验证 proxy borrow 真 arm/restore（需 cai 改路由设置）",
