@@ -289,7 +289,13 @@ object WebViewNetworkProxy {
     fun answerAuth(handler: HttpAuthHandler, host: String?, realm: String?, pageUrl: String?): Boolean {
         val c = credentials ?: return false
         if (realm != REALM) return false
-        if (host != null && host != "127.0.0.1" && host != "localhost" && !host.startsWith("127.0.0.1:")) return false
+        // The challenge must come from the entry endpoint we installed,
+        // port included. Any other loopback service a page can reach
+        // could otherwise forge realm=Minis and collect the entry
+        // password (public page -> local service subresource).
+        val ep = applied ?: return false
+        val port = ep.substringAfterLast(':')
+        if (host != ep && host != "localhost:$port") return false
         // Loopback pages bypass the proxy, so a challenge while one is shown
         // comes from a local server, not the entry: never hand it the password.
         val pageHost = pageUrl?.let { runCatching { android.net.Uri.parse(it).host }.getOrNull() }

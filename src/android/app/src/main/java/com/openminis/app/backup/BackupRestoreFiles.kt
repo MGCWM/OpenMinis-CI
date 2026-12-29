@@ -113,6 +113,14 @@ object BackupRestoreFiles {
                 result.missingBlobs += 1
                 continue
             }
+            // [audit2-C3] The index is package-controlled: a sha like
+            // `../../shared_prefs/x` used to splice straight into a host
+            // path and copy that private file into the restored tree.
+            if (!BackupPathRules.isSha256Hex(sha)) {
+                AppLogger.error(TAG, "[Restore] REJECTED malformed blob sha for ${entry.path}")
+                result.rejectedPaths += 1
+                continue
+            }
             val blob = File(File(File(packageRoot, "blobs"), sha.take(2)), sha)
             if (!blob.isFile) {
                 AppLogger.info(
@@ -124,7 +132,7 @@ object BackupRestoreFiles {
             }
 
             dest.parentFile?.mkdirs()
-            if (writeViaStagedSwap(blob, dest, entry.path)) {
+            if (writeViaStagedSwap(blob, dest, entry.path, sha)) {
                 result.written += 1
                 result.bytes += entry.size
                 // [PAR-261101-06] A restored script stays executable; an older
@@ -156,10 +164,30 @@ object BackupRestoreFiles {
      * atomic, so the destination is either the old bytes or the new ones, never
      * missing (iOS review I2).
      */
-    private fun writeViaStagedSwap(blob: File, dest: File, logicalPath: String): Boolean {
+    private fun writeViaStagedSwap(blob: File, dest: File, logicalPath: String, expectedSha256: String): Boolean {
         val staged = File(dest.parentFile, ".restore-${UUID.randomUUID()}.tmp")
         return try {
-            blob.copyTo(staged, overwrite = true)
+            // [audit2-C3] Verify content against the index hash while
+            // copying: a blob whose bytes don't match its name is not the
+            // file the index claims, whatever path it was found at.
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            blob.inputStream().buffered().use { input ->
+                staged.outputStream().buffered().use { sink ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        digest.update(buf, 0, n)
+                        sink.write(buf, 0, n)
+                    }
+                }
+            }
+            val actual = digest.digest().joinToString("") { "%02x".format(it) }
+            if (actual != expectedSha256) {
+                AppLogger.error(TAG, "[Restore] REJECTED blob hash mismatch for $logicalPath")
+                staged.delete()
+                return false
+            }
             if (!staged.renameTo(dest)) {
                 // Rename can fail across filesystems or if the destination is a
                 // non-empty directory. Fall back to an explicit replace, which

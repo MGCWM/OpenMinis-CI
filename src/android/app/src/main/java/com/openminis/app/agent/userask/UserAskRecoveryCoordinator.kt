@@ -270,9 +270,11 @@ object UserAskRecoveryCoordinator {
             runCatching { s.purge(nowMs) }
             for ((rid, rec) in s.all()) {
                 if (rec.ask.sessionId != sessionId || UserAskCenter.isInProcess(rid)) continue
-                // [T-port-user-ask-fk-crash] One bad record (its session was
-                // deleted, a write hit a constraint) is logged and dropped; it
-                // never fails the load or the process.
+                // [T-port-user-ask-fk-crash] One bad record never fails the
+                // load or the process. A deleted session's record is dropped
+                // below; a failed write keeps its record (deliverLocked is
+                // idempotent), so the next load retries instead of losing
+                // the answer — same semantics as the deferred path.
                 try {
                     if (isDraftId(sessionId) || !r.sessionExists(sessionId)) {
                         AppLogger.info(TAG, "[UserAsk] RECOVER req=${rid.take(8)} dropped: session ${sessionId.take(8)} does not exist")
@@ -283,8 +285,7 @@ object UserAskRecoveryCoordinator {
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    AppLogger.error(TAG, "[UserAsk] RECOVER req=${rid.take(8)} failed, record dropped: ${e.javaClass.simpleName}: ${e.message}")
-                    runCatching { s.remove(rid) }
+                    AppLogger.error(TAG, "[UserAsk] RECOVER req=${rid.take(8)} failed, record kept for retry on next load: ${e.javaClass.simpleName}: ${e.message}")
                 }
             }
         }
@@ -393,8 +394,12 @@ object UserAskRecoveryCoordinator {
                 } } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    AppLogger.error(TAG, "[UserAsk] supersede req=${a.requestId.take(8)} failed, record dropped: ${e.javaClass.simpleName}: ${e.message}")
-                    runCatching { s.remove(a.requestId) }
+                    // Keep the record: the answer exists nowhere else until
+                    // the transcript write lands, and deliverLocked is
+                    // idempotent, so the next session load retries it (no
+                    // async retry here — it would reload the session under
+                    // the send that is just starting).
+                    AppLogger.error(TAG, "[UserAsk] supersede req=${a.requestId.take(8)} failed, record kept for retry on next load: ${e.javaClass.simpleName}: ${e.message}")
                 }
             } finally {
                 supersedingInline -= a.requestId
@@ -403,6 +408,9 @@ object UserAskRecoveryCoordinator {
         return parts.ifEmpty { null }
     }
 
+    /** Write-failure retries per recovered ask, same budget as the deferred path below. */
+    private val recoveredRetries = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
     /** A restored card was answered (or timed out) in this process: write it, then reload + resume. */
     suspend fun deliverRecovered(requestId: String) {
         val s = store ?: return
@@ -410,6 +418,7 @@ object UserAskRecoveryCoordinator {
         if (requestId in supersedingInline) return
         var sid: String? = null
         var resume = false
+        var failed = false
         mutex.withLock {
             val rec = s.record(requestId) ?: return
             val live = UserAskCenter.asks.value[requestId] ?: rec.ask
@@ -420,12 +429,29 @@ object UserAskRecoveryCoordinator {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // [T-port-user-ask-fk-crash] Logged and dropped, never a crash.
-                AppLogger.error(TAG, "[UserAsk] RECOVER deliver req=${requestId.take(8)} failed, record dropped: ${e.javaClass.simpleName}: ${e.message}")
-                runCatching { s.remove(requestId) }
-                return
+                // The record is KEPT, as on the deferred path: the answer
+                // exists nowhere else until the transcript write lands, and
+                // deliverLocked is idempotent (a result already in the
+                // transcript wins), so retrying cannot deliver twice.
+                AppLogger.error(TAG, "[UserAsk] RECOVER deliver req=${requestId.take(8)} failed, record kept for retry: ${e.javaClass.simpleName}: ${e.message}")
+                failed = true
+                false
             }
         }
+        if (failed) {
+            val attempt = recoveredRetries.merge(requestId, 1, Int::plus) ?: 1
+            if (attempt <= MAX_DEFERRED_RETRIES) {
+                scope.launch {
+                    delay(DEFERRED_RETRY_BASE_MS shl (attempt - 1))
+                    deliverRecovered(requestId)
+                }
+            } else {
+                AppLogger.error(TAG, "[UserAsk] RECOVER deliver req=${requestId.take(8)} still failing after $MAX_DEFERRED_RETRIES retries; record kept for next load")
+                recoveredRetries.remove(requestId)
+            }
+            return
+        }
+        recoveredRetries.remove(requestId)
         sid?.let { onDelivered?.invoke(it, resume) }
     }
 

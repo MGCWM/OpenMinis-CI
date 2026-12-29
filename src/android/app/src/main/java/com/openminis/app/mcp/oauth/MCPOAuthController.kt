@@ -160,8 +160,12 @@ class MCPOAuthController(
         // out of here, into the form's coroutine, which has no handler - the
         // app crashed. Every such failure is a Result now; cancellation still
         // propagates.
+        // [audit-r2] A new authorize supersedes any freshness renewal in
+        // flight for this server (and is itself superseded by a signOut):
+        // the epoch is re-checked under epochLock before tokens are stored.
+        val epoch = bumpSignInEpoch(server)
         return try {
-            authorizeUnchecked(server, serverUrl, oauth, expectedIssuer, onExchange)
+            authorizeUnchecked(server, serverUrl, oauth, expectedIssuer, onExchange, epoch)
         } catch (e: kotlin.coroutines.cancellation.CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -176,6 +180,7 @@ class MCPOAuthController(
         oauth: MCPOAuthConfig,
         expectedIssuer: String?,
         onExchange: () -> Unit,
+        epoch: Long,
     ): Result {
         if (!oauth.isConfigured) {
             return Result.Failed("OAuth is not fully configured (client id + endpoints required).")
@@ -207,6 +212,7 @@ class MCPOAuthController(
                     suspendCancellableCoroutine<Callback> { cont ->
                         val srv = OAuthCallbackServer(
                             port,
+                            expectedState = { pkce.state },
                             // [T-oauth-callback-double-resume] Denied / failed on the
                             // provider's page: end the sign-in now with its reason.
                             onError = { err -> if (cont.isActive) cont.resumeWithException(err.toException(context)) },
@@ -272,7 +278,7 @@ class MCPOAuthController(
 
             onExchange()
             awaitForeground()
-            exchangeCode(server, oauth, redirect, resource, answer.code, pkce.verifier)
+            exchangeCode(server, oauth, redirect, resource, answer.code, pkce.verifier, epoch)
         }
     }
 
@@ -283,6 +289,7 @@ class MCPOAuthController(
         resource: String?,
         code: String,
         verifier: String,
+        epoch: Long,
     ): Result {
         val body = buildTokenExchangeBody(
             code = code,
@@ -331,8 +338,14 @@ class MCPOAuthController(
             refreshToken = json?.optString("refresh_token", "")?.ifBlank { null },
             expiresAtMs = if (expiresIn > 0) System.currentTimeMillis() + expiresIn * 1000 else 0L,
         )
-        secrets.setTokens(server, stored)
-        materializeBridge(server, oauth, resource, stored)?.let { return Result.Failed(it) }
+        synchronized(epochLock) {
+            if (currentSignInEpoch(server) != epoch) {
+                AppLogger.info(TAG, "[Authorize] '$server' superseded while exchanging - tokens not stored")
+                return Result.Cancelled
+            }
+            secrets.setTokens(server, stored)
+            materializeBridge(server, oauth, resource, stored)?.let { return Result.Failed(it) }
+        }
         AppLogger.info(TAG, "[Authorize] '$server' OK (hasRefresh=${stored.refreshToken != null}, expiresIn=${expiresIn}s)")
         return Result.Success
     }
@@ -405,14 +418,36 @@ class MCPOAuthController(
     /** Sign out: drop the tokens and the guest bridge. The client secret is
      *  configuration, not a session, and is kept. */
     fun signOut(server: String) {
-        secrets.signOut(server)
-        bridgeFile(server)?.delete()
+        // Bump + delete atomically w.r.t. freshness/authorize token stores:
+        // a renewal in flight either stored before this (and is deleted
+        // here) or sees the new epoch and stores nothing.
+        synchronized(epochLock) {
+            bumpSignInEpochLocked(server)
+            secrets.signOut(server)
+            bridgeFile(server)?.delete()
+        }
     }
+
+    /** signOut only if no authorize/signOut superseded [epoch] meanwhile. */
+    private fun signOutIfCurrent(server: String, epoch: Long): Boolean =
+        synchronized(epochLock) {
+            if (currentSignInEpoch(server) != epoch) {
+                false
+            } else {
+                bumpSignInEpochLocked(server)
+                secrets.signOut(server)
+                bridgeFile(server)?.delete()
+                true
+            }
+        }
 
     /** Full cleanup when the server entry is deleted. */
     fun purge(server: String) {
-        secrets.purge(server)
-        bridgeFile(server)?.delete()
+        synchronized(epochLock) {
+            bumpSignInEpochLocked(server)
+            secrets.purge(server)
+            bridgeFile(server)?.delete()
+        }
     }
 
     fun isAuthorized(server: String): Boolean = secrets.tokens(server)?.accessToken?.isNotEmpty() == true
@@ -431,10 +466,10 @@ class MCPOAuthController(
         // invalid_grant sign-out would delete the winner's new tokens.
         // The queued caller re-reads inside the lock and sees FRESH.
         freshnessMutexes.getOrPut(server) { Mutex() }.withLock {
-            freshnessLocked(server, oauth, serverUrl)
+            freshnessLocked(server, oauth, serverUrl, currentSignInEpoch(server))
         }
 
-    private suspend fun freshnessLocked(server: String, oauth: MCPOAuthConfig, serverUrl: String?): Freshness =
+    private suspend fun freshnessLocked(server: String, oauth: MCPOAuthConfig, serverUrl: String?, epoch: Long): Freshness =
         withContext(Dispatchers.IO) {
             val current = currentTokens(server, oauth, serverUrl)
                 ?: return@withContext Freshness.NEEDS_SIGN_IN
@@ -453,7 +488,7 @@ class MCPOAuthController(
                     return@withContext Freshness.UNKNOWN
                 }
                 AppLogger.info(TAG, "[Refresh] '$server' expired and has nothing to renew it with")
-                signOut(server)
+                if (!signOutIfCurrent(server, epoch)) return@withContext Freshness.UNKNOWN
                 return@withContext Freshness.NEEDS_SIGN_IN
             }
             val form = linkedMapOf(
@@ -484,8 +519,7 @@ class MCPOAuthController(
                             Freshness.UNKNOWN
                         } else {
                             AppLogger.error(TAG, "[Refresh] '$server' HTTP $status: the sign-in is no longer accepted - signed out")
-                            signOut(server)
-                            Freshness.NEEDS_SIGN_IN
+                            if (signOutIfCurrent(server, epoch)) Freshness.NEEDS_SIGN_IN else Freshness.UNKNOWN
                         }
                     }
                     is MCPOAuthSignInLogic.TokenFailure.Other -> {
@@ -506,9 +540,15 @@ class MCPOAuthController(
                 refreshToken = obj?.optString("refresh_token", "")?.ifEmpty { null } ?: refresh,
                 expiresAtMs = if (expiresIn > 0) System.currentTimeMillis() + expiresIn * 1000 else 0L,
             )
-            secrets.setTokens(server, renewed)
-            materializeBridge(server, oauth, resource, renewed)?.let {
-                AppLogger.error(TAG, "[Refresh] '$server' renewed but the sandbox copy failed: $it")
+            synchronized(epochLock) {
+                if (currentSignInEpoch(server) != epoch) {
+                    AppLogger.info(TAG, "[Refresh] '$server' superseded while renewing - tokens not stored")
+                    return@withContext Freshness.UNKNOWN
+                }
+                secrets.setTokens(server, renewed)
+                materializeBridge(server, oauth, resource, renewed)?.let {
+                    AppLogger.error(TAG, "[Refresh] '$server' renewed but the sandbox copy failed: $it")
+                }
             }
             AppLogger.info(TAG, "[Refresh] '$server' renewed (expiresIn=${expiresIn}s)")
             Freshness.RENEWED
@@ -556,9 +596,13 @@ class MCPOAuthController(
     /** Re-write the bridge after an edit (e.g. a new client secret or URL) so
      *  the guest's refresh path sees the current material. Best effort. */
     fun refreshBridgeIfAuthorized(server: String, oauth: MCPOAuthConfig, serverUrl: String?) {
-        val t = secrets.tokens(server) ?: return
-        materializeBridge(server, oauth, McpPkce.canonicalResourceUri(serverUrl), t)?.let {
-            AppLogger.error(TAG, "[Bridge] refresh for '$server' failed: $it")
+        // Under epochLock so a signOut cannot interleave read->materialize
+        // and leave a resurrected bridge behind.
+        synchronized(epochLock) {
+            val t = secrets.tokens(server) ?: return
+            materializeBridge(server, oauth, McpPkce.canonicalResourceUri(serverUrl), t)?.let {
+                AppLogger.error(TAG, "[Bridge] refresh for '$server' failed: $it")
+            }
         }
     }
 
@@ -642,6 +686,30 @@ class MCPOAuthController(
 
         /** Per-server [freshness] locks, shared across controller instances. */
         private val freshnessMutexes = ConcurrentHashMap<String, Mutex>()
+
+        /**
+         * [audit-r2] Sign-in generation per server. signOut/purge are
+         * non-suspend UI calls and cannot take the freshness Mutex, so
+         * instead they bump this epoch (under [epochLock], together with
+         * the delete); authorize bumps it too. Freshness/authorize capture
+         * the epoch and re-check it under [epochLock] in the same critical
+         * section that stores tokens / materializes the bridge, so a
+         * renewal or exchange in flight can neither resurrect a sign-out
+         * nor delete a newer sign-in.
+         */
+        private val signInEpochs = ConcurrentHashMap<String, Long>()
+        private val epochLock = Any()
+
+        private fun currentSignInEpoch(server: String): Long = signInEpochs[server] ?: 0L
+
+        private fun bumpSignInEpochLocked(server: String): Long {
+            val next = currentSignInEpoch(server) + 1
+            signInEpochs[server] = next
+            return next
+        }
+
+        private fun bumpSignInEpoch(server: String): Long =
+            synchronized(epochLock) { bumpSignInEpochLocked(server) }
 
         /** How long a redirect that is already on its way may take to land
          *  after Minis is back in front (xAI uses the same 1.5 s). */

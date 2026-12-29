@@ -229,3 +229,21 @@ func TestXMapUDPSessionCurrentDetectsPortReuse(t *testing.T) {
 		t.Fatal("orphaned session not evicted/closed")
 	}
 }
+
+func TestXMapUDPReadErrorEvictsSession(t *testing.T) {
+	x := &XMap{hub: New(newFake(), nil), dir: t.TempDir(), sessions: map[int]*xudpSession{}}
+	peer, conn := net.Pipe()
+	s := &xudpSession{x: x, port: 45681, dest: xmapDest{addr: "127.0.0.1:1111"}, conn: conn}
+	x.sessions[45681] = s
+	x.ucount().active.Add(1)
+	done := make(chan struct{})
+	go func() { s.readBack(nil); close(done) }()
+	peer.Close() // destination conn read now errors
+	<-done
+	if x.sessions[45681] != nil || !s.closed.Load() {
+		t.Fatal("session left mapped after read error (zombie)")
+	}
+	if got := x.ucount().active.Load(); got != 0 {
+		t.Fatalf("active=%d, want 0", got)
+	}
+}

@@ -450,6 +450,7 @@ class XAIOAuthManager(context: Context, instanceId: String) : OAuthManager(conte
                 val (code, state) = suspendCancellableCoroutine<Pair<String, String?>> { cont ->
                     val server = OAuthCallbackServer(
                         callbackPort,
+                        expectedState = { expectedState },
                         // [T-oauth-callback-double-resume] Denied / failed on
                         // the provider's page: end the sign-in now with its reason.
                         onError = { err -> if (cont.isActive) cont.resumeWithException(err.toException(context)) },

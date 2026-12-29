@@ -13,6 +13,16 @@ import kotlinx.coroutines.withTimeoutOrNull
 class WebViewWedgedException(message: String) : IllegalStateException(message)
 
 /**
+ * [audit2-B1] The tab was disposed (closed / preempted / evicted) while an
+ * action was waiting on it. Deliberately NOT a CancellationException:
+ * dispose used to cancel() the in-flight deferreds, which made a reclaim
+ * indistinguishable from the user pressing Stop — the preempt retry notice
+ * was bypassed and structured-concurrency callers tore down as if cancelled.
+ */
+class BrowserTabDisposedException(message: String = "browser tab was closed") :
+    IllegalStateException(message)
+
+/**
  * (GH#245) Timing rules for one browser action, kept free of WebView so they
  * can be unit-tested with plain coroutines.
  *
@@ -40,6 +50,28 @@ internal object BrowserActionGuard {
     const val ACTION_DEAD_TIMEOUT_MS = 75_000L
 
     /**
+     * [audit2-B6] Per-action deadline. The flat 75s ceiling killed
+     * legitimate long waits: wait_for/wait_for_url/wait_for_cookie/
+     * wait_for_network_idle accept up to 120s and execute_js up to 300s,
+     * so a caller who asked for 120s got the tab marked wedged and rebuilt
+     * (login state gone) at 75s with a "page stopped responding" error.
+     * [timeoutRaw] is the caller's `timeout` argument, in SECONDS for the
+     * wait/execute_js actions (despite the timeoutMs field name) and in
+     * milliseconds for wait_for_dom_stable. Grace covers the action's own
+     * settle/probe work after its budget expires.
+     */
+    fun deadlineFor(action: BrowserAction, timeoutRaw: Int?): Long = when (action) {
+        BrowserAction.EXECUTE_JS ->
+            ((timeoutRaw?.takeIf { it > 0 } ?: 30).coerceAtMost(300) + 30) * 1000L
+        BrowserAction.WAIT_FOR, BrowserAction.WAIT_FOR_URL,
+        BrowserAction.WAIT_FOR_COOKIE, BrowserAction.WAIT_FOR_NETWORK_IDLE ->
+            ((timeoutRaw?.takeIf { it > 0 } ?: 30).coerceAtMost(120) + 30) * 1000L
+        BrowserAction.WAIT_FOR_DOM_STABLE ->
+            maxOf(ACTION_DEAD_TIMEOUT_MS, (timeoutRaw ?: 5_000).coerceIn(1_000, 60_000) + 15_000L)
+        else -> ACTION_DEAD_TIMEOUT_MS
+    }
+
+    /**
      * A cancellation that arrives after the action has run this long is taken
      * as "the page stopped answering" (the CLI's 90s timeout, or the deadline
      * above). A shorter one is a user pressing Stop on a healthy page, which
@@ -60,6 +92,9 @@ internal object BrowserActionGuard {
         data class DeadlineExceeded(val elapsedMs: Long) : Outcome<Nothing>()
         /** The WebView reported itself unusable mid-action. */
         data class Wedged(val message: String) : Outcome<Nothing>()
+
+        /** [audit2-B1] The tab was disposed mid-action (close/preempt/evict). */
+        data class Disposed(val message: String) : Outcome<Nothing>()
     }
 
     /**
@@ -96,6 +131,8 @@ internal object BrowserActionGuard {
                 onSuspect("action exceeded ${deadlineMs / 1000}s deadline")
                 Outcome.DeadlineExceeded(elapsed)
             }
+        } catch (e: BrowserTabDisposedException) {
+            Outcome.Disposed(e.message ?: "browser tab was closed")
         } catch (e: WebViewWedgedException) {
             Outcome.Wedged(e.message ?: "browser tab stopped responding")
         } catch (e: CancellationException) {

@@ -14,10 +14,10 @@ import java.util.concurrent.TimeUnit
  * Host Magisk / KernelSU `su` passthrough, with Shizuku as fallback.
  *
  * Guest `su` / `android-su` is intercepted by native_offload and executed
- * as the **host** superuser binary (`su -c …`) first. Elevation is probed
- * with a throwaway `su -c /system/bin/id` BEFORE the payload runs: only a
- * failed probe (payload provably never executed) falls back to Shizuku
- * (`sh -c`). Once the probe shows uid=0 the payload runs exactly once and
+ * as the **host** superuser binary (`su -c …`) first. Probe and payload share ONE su invocation
+ * ([SuCommand.wrapWithProbe]): only its refusal sentinel (payload
+ * provably never executed) falls back to Shizuku (`sh -c`). At uid=0
+ * the payload runs exactly once and
  * its result is returned as-is — inferring "elevation refused" from the
  * payload's own exit code/output could re-run a command that already ran.
  * Shizuku's own agent permission is not required — `su_cli` is the gate; Shizuku is only the
@@ -87,34 +87,31 @@ class SuOffloadHandler : NativeOffloadHandler {
 
     private fun exec(command: String, timeoutMs: Long): NativeOffloadResult {
         val su = SuCommand.findSuBinary()
-        if (su != null) {
-            // [audit-33] Probe first: the payload has not run yet, so a
-            // failed probe is the one case where the Shizuku fallback is
-            // provably not a second execution.
-            val probe = try {
-                SuCommand.runHost(listOf(su, "-c", "/system/bin/id"), timeoutMs)
-            } catch (t: Throwable) {
-                AppLogger.warning(TAG, "su probe failed to start: ${t.message}")
-                return execViaShizuku(command, timeoutMs, t.message ?: "host su failed")
-            }
-            if (!SuCommand.probeSucceeded(probe.first, probe.second)) {
-                AppLogger.info(TAG, "host su probe did not reach uid=0 (code=${probe.first}); trying Shizuku")
-                return execViaShizuku(command, timeoutMs, "host su refused elevation")
-            }
-            return try {
-                val (code, output) = SuCommand.runHost(listOf(su, "-c", command), timeoutMs)
-                NativeOffloadResult(code, output)
-            } catch (t: Throwable) {
-                // The payload may already have run; never retry it elsewhere.
-                AppLogger.warning(TAG, "su -c failed after successful probe: ${t.message}")
-                NativeOffloadResult(
-                    1,
-                    "android-su: host su command failed (${t.message}); not retried via Shizuku " +
-                        "because it may already have executed.\n",
-                )
-            }
+            ?: return execViaShizuku(command, timeoutMs, "host su binary not found")
+        val startedAt = System.currentTimeMillis()
+        val token = java.util.UUID.randomUUID().toString()
+        val (code, output) = try {
+            SuCommand.runHost(listOf(su, "-c", SuCommand.wrapWithProbe(command, token)), timeoutMs)
+        } catch (t: Throwable) {
+            // The wrapper may already have exec'd the payload; never retry.
+            AppLogger.warning(TAG, "su -c failed to run: ${t.message}")
+            return NativeOffloadResult(
+                1,
+                "android-su: host su command failed (${t.message}); not retried via Shizuku " +
+                    "because it may already have executed.\n",
+            )
         }
-        return execViaShizuku(command, timeoutMs, "host su binary not found")
+        if (SuCommand.probeRefused(code, output, token)) {
+            AppLogger.info(TAG, "host su did not reach uid=0; trying Shizuku")
+            // The fallback shares the caller's timeout budget instead of
+            // starting a second full one.
+            val remaining = timeoutMs - (System.currentTimeMillis() - startedAt)
+            if (remaining <= 0) {
+                return NativeOffloadResult(124, "android-su: timed out after ${timeoutMs}ms\n")
+            }
+            return execViaShizuku(command, remaining, "host su refused elevation")
+        }
+        return NativeOffloadResult(code, output)
     }
 
     private fun execViaShizuku(
@@ -283,11 +280,27 @@ internal object SuCommand {
         return proc.exitValue() to text
     }
 
+    /** Exit code the probe wrapper uses when uid != 0 (payload not run). */
+    const val PROBE_REFUSED_EXIT = 125
+
     /**
-     * True only when the throwaway probe command ran as root. Anything
-     * else (denied prompt, fake su dropping to shell uid, timeout) means
-     * the payload has not executed and the Shizuku fallback is safe.
+     * One su invocation that probes uid and, only at uid=0, execs the
+     * payload. At any other uid it prints a per-invocation random sentinel
+     * and exits [PROBE_REFUSED_EXIT] without touching the payload - the
+     * one outcome where the Shizuku fallback is provably not a second
+     * execution. The random sentinel means payload output cannot forge a
+     * refusal (it does not know the token when the command was written).
+     * Sharing one invocation also means a Magisk "allow once" grant is
+     * spent on the payload, not on a throwaway probe.
      */
-    fun probeSucceeded(exitCode: Int, output: String): Boolean =
-        exitCode == 0 && Regex("""(^|\s)uid=0(\(|\s|$)""").containsMatchIn(output)
+    fun wrapWithProbe(command: String, token: String): String {
+        val quoted = "'" + command.replace("'", "'\''") + "'"
+        return "if [ \"\$(/system/bin/id -u 2>/dev/null)\" != \"0\" ]; then " +
+            "echo \"__minis_su_refused_$token\"; exit $PROBE_REFUSED_EXIT; fi; " +
+            "exec /system/bin/sh -c $quoted"
+    }
+
+    /** True only for the wrapper's own refusal: sentinel + refusal code. */
+    fun probeRefused(exitCode: Int, output: String, token: String): Boolean =
+        exitCode == PROBE_REFUSED_EXIT && output.contains("__minis_su_refused_$token")
 }

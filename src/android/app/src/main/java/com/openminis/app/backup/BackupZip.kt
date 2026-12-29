@@ -55,6 +55,11 @@ object BackupZip {
      * package's file count.
      */
     private const val COPY_BUFFER_BYTES = 256 * 1024
+    /** [audit2-C6] Sanity bound only; legit workspaces exceed the old 200k. */
+    const val MAX_EXTRACT_ENTRIES = 2_000_000
+    /** Keep this much free while extracting; checked as bytes land. */
+    const val FREE_SPACE_RESERVE_BYTES = 32L * 1024 * 1024
+    const val SPACE_CHECK_INTERVAL_BYTES = 16L * 1024 * 1024
 
     /**
      * [T-android-zip-store-by-content] How much of a member to sniff.
@@ -305,22 +310,31 @@ object BackupZip {
                 val entry = zis.nextEntry ?: break
                 // Imported package is untrusted: bound entry count, and
                 // never extract into the last of the free space (zip bomb
-                // filling the device). Legit multi-GB restores still pass
-                // while the disk actually has room.
-                if (++entryCount > 200_000) throw ZipException("Too many entries in backup package")
-                if (root.usableSpace < 256L * 1024 * 1024) {
-                    throw ZipException("Not enough free space to extract backup")
-                }
+                // filling the device). [audit2-C6] The old 200k-entry /
+                // 256MiB-free gates refused legitimate restores (a big
+                // workspace exports >200k files; a 10MB package on a device
+                // with 200MB free is fine). Entry cap is now a sanity bound
+                // only, and free space is judged against a small reserve
+                // while copying, so a package that actually fits extracts.
+                if (++entryCount > MAX_EXTRACT_ENTRIES) throw ZipException("Too many entries in backup package")
                 val out = safeResolve(root, entry.name)
                 if (entry.isDirectory) {
                     out.mkdirs()
                 } else {
                     out.parentFile?.mkdirs()
                     out.outputStream().buffered().use { sink ->
+                        var sinceSpaceCheck = 0L
                         while (true) {
                             val n = zis.read(buf)
                             if (n < 0) break
                             sink.write(buf, 0, n)
+                            sinceSpaceCheck += n
+                            if (sinceSpaceCheck >= SPACE_CHECK_INTERVAL_BYTES) {
+                                sinceSpaceCheck = 0
+                                if (root.usableSpace < FREE_SPACE_RESERVE_BYTES) {
+                                    throw ZipException("Not enough free space to extract backup")
+                                }
+                            }
                         }
                     }
                     onProgress?.invoke(entry.name)
@@ -357,7 +371,7 @@ object BackupZip {
         ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
-                if (out.size >= 200_000) throw ZipException("Too many entries in backup package")
+                if (out.size >= MAX_EXTRACT_ENTRIES) throw ZipException("Too many entries in backup package")
                 out.add(entry.name)
                 zis.closeEntry()
             }

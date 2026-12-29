@@ -93,7 +93,13 @@ object NetworkRuntime {
             val p = port ?: return null
             if (password.isEmpty()) return null
             if (route(tag) == NetworkRoute.Direct && !tailscaleEnabled) return null
-            return SocksEndpoint(p, tag, password, httpPort)
+            // HTTP front not listening (StartHTTP failed) while the SOCKS
+            // entry is up: HTTP clients (OkHttp, WebView) must fail
+            // closed like entryDown, not silently go direct around the
+            // chosen proxy/exit. A Direct route keeps null (direct is
+            // its intent; only the tailnet split is lost).
+            val http = httpPort ?: if (route(tag) == NetworkRoute.Direct) null else BLOCKED_PORT
+            return SocksEndpoint(p, tag, password, http)
         }
 
         override fun toString(): String =

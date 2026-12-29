@@ -123,7 +123,7 @@ class ModelUseOffloadHandler(
         // its images landed in minis-sessions/<helperId>/attachments: not at
         // the /var/minis/attachments path the guest was told, and never
         // visible from the parent chat.
-        val caller = OffloadCallerSession.resolve(request.sessionId)
+        val caller = OffloadCallerSession.resolve(request.gateSessionId)
         val callerSid = caller.sid
         AppLogger.info(TAG, "[ModelUse] run caller=${callerSid?.take(8) ?: "nil"} via=${caller.source}")
         val modelArg = args.get("model")
@@ -1422,9 +1422,17 @@ class ModelUseOffloadHandler(
         val m = Regex("^/var/minis/(attachments|offloads|workspace|browser)(/.*)?$").find(linuxPath)
             ?: return null
         val sub = m.groupValues[1]
-        val rest = m.groupValues[2].removePrefix("/")
+        // [audit2-C1] `rest` is guest-controlled: fold `..` in guest space
+        // and refuse a canonical escape (planted symlink) instead of
+        // splicing it straight onto the session dir.
+        if (sessionId.contains('/') || sessionId.contains('\\') ||
+            sessionId == "." || sessionId == ".."
+        ) return null
+        val normalized = PRootKernel.normalizeGuestPath(linuxPath) ?: return null
+        val rest = normalized.removePrefix("/var/minis/$sub").removePrefix("/")
         val base = File(context.filesDir, "minis-sessions/$sessionId/$sub")
-        return if (rest.isEmpty()) base else File(base, rest)
+        val candidate = if (rest.isEmpty()) base else File(base, rest)
+        return PRootKernel.containedOrNull(candidate, listOf(base))
     }
 
     /** [T-android-model-use-session-scoped-write] One-line audit of a model-use
@@ -1612,7 +1620,28 @@ class ModelUseOffloadHandler(
     private fun readLinuxPath(linuxPath: String): String? {
         val hostFile: File = PRootKernel.resolveHostPath(linuxPath) ?: return null
         if (!hostFile.exists() || !hostFile.isFile) return null
-        return try { hostFile.readText() } catch (_: Throwable) { null }
+        // [audit2-C1] Bounded read: the content is forwarded to a model
+        // provider, so an unbounded file must not be slurped whole.
+        if (hostFile.length() > MAX_LINUX_PATH_READ_BYTES) return null
+        return try {
+            hostFile.inputStream().use { input ->
+                val bytes = input.readNBytesCompat(MAX_LINUX_PATH_READ_BYTES + 1)
+                if (bytes.size > MAX_LINUX_PATH_READ_BYTES) null else String(bytes, Charsets.UTF_8)
+            }
+        } catch (_: Throwable) { null }
+    }
+
+    private fun java.io.InputStream.readNBytesCompat(n: Int): ByteArray {
+        val buf = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(8192)
+        var left = n
+        while (left > 0) {
+            val r = read(chunk, 0, minOf(chunk.size, left))
+            if (r < 0) break
+            buf.write(chunk, 0, r)
+            left -= r
+        }
+        return buf.toByteArray()
     }
 
     /**
@@ -1800,14 +1829,26 @@ class ModelUseOffloadHandler(
                     "/var/minis/<scope>/<path>, or an absolute Linux path."
             )
         }
+        // [audit2-C1] No raw host-path fallback: `file:///data/data/...`
+        // used to read any app-private file and forward it to the provider.
+        // Only paths resolving inside the sandbox are readable.
         val hostFile: File = PRootKernel.resolveHostPath(linuxPath)
-            ?: File(linuxPath).takeIf { it.exists() && it.isFile }
             ?: throw ImageInputError("Image file not found at '$url'.")
         if (!hostFile.exists() || !hostFile.isFile) {
             throw ImageInputError("Image file not found at '$url' (resolved to ${hostFile.absolutePath}).")
         }
+        if (hostFile.length() > MAX_IMAGE_INPUT_BYTES) {
+            throw ImageInputError("Image file at '$url' is ${hostFile.length()} bytes, over the ${MAX_IMAGE_INPUT_BYTES / (1024 * 1024)} MB limit.")
+        }
         val bytes = try {
-            hostFile.readBytes()
+            hostFile.inputStream().use { it.readNBytesCompat(MAX_IMAGE_INPUT_BYTES + 1) }
+                .also {
+                    if (it.size > MAX_IMAGE_INPUT_BYTES) {
+                        throw ImageInputError("Image file at '$url' exceeds the size limit.")
+                    }
+                }
+        } catch (e: ImageInputError) {
+            throw e
         } catch (e: Throwable) {
             throw ImageInputError("Image file at '$url' is unreadable: ${e.message}")
         }
@@ -1851,6 +1892,9 @@ class ModelUseOffloadHandler(
 
     companion object {
         private const val TAG = "ModelUseOffload"
+        /** [audit2-C1] Caps for guest-named files read on the host. */
+        private const val MAX_LINUX_PATH_READ_BYTES = 8 * 1024 * 1024
+        private const val MAX_IMAGE_INPUT_BYTES = 32 * 1024 * 1024
         private const val NO_MODELS_HINT =
             "No models available. Go to Settings > Model Groups to add models that the agent can use."
 

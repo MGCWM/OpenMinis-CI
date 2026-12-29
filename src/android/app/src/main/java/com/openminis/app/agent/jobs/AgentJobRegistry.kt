@@ -701,8 +701,20 @@ object AgentJobRegistry {
     /** A wait-mode helper converts to background when the user follows up. */
     fun setThen(jobId: String, then: AgentJobThen) { update(jobId) { it.copy(then = then) } }
 
-    /** The producer has started the run in [sessionId]. [onCancel] stops it. */
-    fun markRunning(jobId: String, sessionId: String?, onCancel: (() -> Unit)? = null) {
+    /**
+     * The producer is starting the run in [sessionId]. [onCancel] stops it.
+     *
+     * False when the job is already closed (a Stop landed while it was
+     * PENDING, before the producer got here): the caller must NOT start the
+     * run — or must cancel the stream it already started — because no cancel
+     * hook will ever fire for a finished job. The hook is registered BEFORE
+     * the transition and re-checked after it, so a cancel racing this call
+     * either finds the hook (and fires it) or has already closed the job,
+     * which the transition then sees and reports as false; there is no
+     * window where the job is RUNNING but hookless.
+     */
+    fun markRunning(jobId: String, sessionId: String?, onCancel: (() -> Unit)? = null): Boolean {
+        if (onCancel != null) cancelHooks[jobId] = onCancel
         var transitioned = false
         val job = update(jobId) {
             // A Stop that landed before the run started already closed this
@@ -715,10 +727,16 @@ object AgentJobRegistry {
                 runSessionId = sessionId ?: it.runSessionId,
                 remaining = it.remaining?.let { r -> maxOf(0, r - 1) },
             ) }
-        } ?: return
-        if (!transitioned) return
-        if (onCancel != null) cancelHooks[jobId] = onCancel
+        }
+        if (job == null || !transitioned) {
+            // Drop only the hook this call installed; a racing cancel may
+            // already have removed (and fired) it.
+            if (onCancel != null) cancelHooks.remove(jobId, onCancel)
+            AppLogger.info(TAG, "RUNNING refused job=${jobId.take(8)}: already closed, producer must not start")
+            return false
+        }
         AppLogger.info(TAG, "RUNNING ${job.logLabel} session=${sessionId?.take(8) ?: "nil"} fired=${job.firedCount}")
+        return true
     }
 
     // ── Steering  [T-sub-agents-steer] ──────────────────────────────────────

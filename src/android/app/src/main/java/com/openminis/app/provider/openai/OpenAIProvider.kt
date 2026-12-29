@@ -24,6 +24,7 @@ import com.openminis.app.provider.applyUserAgentOverride
 import com.openminis.app.provider.safeOptString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1516,6 +1517,14 @@ class OpenAIProvider private constructor(
             streamClient.newBuilder().readTimeout(raisedReadSec.toLong(), TimeUnit.SECONDS).build()
         } else streamClient
         val call = callClient.newCall(request.newBuilder().tag(CallWatchState::class.java, watchState).build())
+        // [audit-r2] Collector cancellation (user Stop) cannot interrupt the
+        // blocking execute()/readLine() below by itself, and awaitClose only
+        // runs once this block returns - which a silent stream may not do
+        // for minutes, billing all the while. Cancel the call the moment
+        // the producer job completes with a cause (same hook as Anthropic/
+        // Gemini; Job.invokeOnCancellation is experimental, hence
+        // invokeOnCompletion).
+        coroutineContext[Job]?.invokeOnCompletion { cause -> if (cause != null) call.cancel() }
         // [T-android-stale-conn-retry-hang] Time-to-first-byte watchdog. A
         // request written into a dead pooled h2 tunnel (local proxy socket
         // survives a network flap) produces NO further events — no headers,
@@ -1574,6 +1583,7 @@ class OpenAIProvider private constructor(
         val response = try {
             call.execute()
         } catch (e: IOException) {
+            if (!isActive) throw CancellationException("stream cancelled")
             if (ttfbTimedOut.get()) {
                 throw LLMError.TransientError(
                     "No response from the server ${ttfbBudgetMs / 1000} seconds after the request — it had not started answering",
@@ -2473,6 +2483,9 @@ class OpenAIProvider private constructor(
                 )
             }
         } catch (e: Exception) {
+            // Our own cancellation surfacing as IOException("Canceled") from
+            // the hook above is not a stream error.
+            if (e is CancellationException || !isActive) throw CancellationException("stream cancelled")
             // T321: never silently swallow — log message + top-3 stack frames.
             val frames = e.stackTrace.take(3).joinToString(" | ") { "${it.className}.${it.methodName}:${it.lineNumber}" }
             com.openminis.app.logging.AppLogger.error(

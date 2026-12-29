@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FilterInputStream
@@ -68,13 +69,60 @@ class RootfsManager private constructor(private val context: Context) {
     )
     val installState: StateFlow<RootfsInstallState> = _installState.asStateFlow()
 
+    /** [audit2-C5] Serialises install/reset/restore: boot extraction and a
+     *  management-page reset must never interleave on the same tree. */
+    private val installMutex = kotlinx.coroutines.sync.Mutex()
+
+    /**
+     * [audit2-C2] Make [file] safe for a host-side write inside the rootfs.
+     * The guest can plant symlinks anywhere in its tree; following one would
+     * let the host (app uid) write into app-private storage outside the
+     * sandbox. Refuses when the existing parent chain resolves outside
+     * [rootfsDir]; deletes a symlinked final component so the write creates
+     * a fresh regular file instead of following the link.
+     */
+    private fun prepareRootfsWrite(file: File): Boolean {
+        val root = runCatching { rootfsDir.canonicalFile }.getOrNull() ?: return false
+        val parent = file.parentFile ?: return false
+        // Deepest existing ancestor must already resolve inside the rootfs
+        // before mkdirs creates anything through a planted link.
+        var ancestor: File? = parent
+        while (ancestor != null && !ancestor.exists() && !Files.isSymbolicLink(ancestor.toPath())) {
+            ancestor = ancestor.parentFile
+        }
+        val ancestorCanonical = ancestor?.let { runCatching { it.canonicalFile }.getOrNull() } ?: return false
+        if (ancestorCanonical != root && !ancestorCanonical.path.startsWith(root.path + File.separator)) {
+            Log.w(TAG, "[audit2-C2] refusing host write outside rootfs: $file")
+            return false
+        }
+        parent.mkdirs()
+        val parentCanonical = runCatching { parent.canonicalFile }.getOrNull() ?: return false
+        if (parentCanonical != root && !parentCanonical.path.startsWith(root.path + File.separator)) {
+            Log.w(TAG, "[audit2-C2] refusing host write outside rootfs: $file")
+            return false
+        }
+        if (Files.isSymbolicLink(file.toPath())) file.delete()
+        return true
+    }
+
+    /** mkdirs that refuses to create/follow a guest-planted symlink dir. */
+    private fun prepareRootfsDir(dir: File): Boolean {
+        if (Files.isSymbolicLink(dir.toPath())) dir.delete()
+        // Reuse the write guard on a probe child to validate the chain.
+        if (!prepareRootfsWrite(File(dir, ".minis-probe"))) return false
+        File(dir, ".minis-probe").delete()
+        return dir.isDirectory || dir.mkdirs()
+    }
+
     /**
      * Install Ubuntu rootfs from assets if not already present.
      * Extracts ubuntu-base.tar.gz using manual POSIX tar parsing.
      * Progress is published to [installState] (Preparing → Extracting(f) →
      * Finalizing → Installed / Failed).
      */
-    suspend fun installIfNeeded() = withContext(Dispatchers.IO) {
+    suspend fun installIfNeeded() = installMutex.withLock { installIfNeededLocked() }
+
+    private suspend fun installIfNeededLocked() = withContext(Dispatchers.IO) {
         if (isInstalled) {
             Log.d(TAG, "Rootfs already installed at $rootfsDir")
             _installState.value = RootfsInstallState.Installed
@@ -154,12 +202,12 @@ class RootfsManager private constructor(private val context: Context) {
             // skips bind mounts whose target path doesn't exist.
             val minisSubdirs = listOf("attachments", "offloads", "workspace", "skills", "memory", "shared", "mounts", "docs")
             for (subdir in minisSubdirs) {
-                File(rootfsDir, "var/minis/$subdir").mkdirs()
+                prepareRootfsDir(File(rootfsDir, "var/minis/$subdir"))
             }
 
             // Pre-create /opt/bin — appears in PATH so users can drop third-party
             // binaries here without first `mkdir -p`. Matches iOS PATH layout.
-            File(rootfsDir, "opt/bin").mkdirs()
+            prepareRootfsDir(File(rootfsDir, "opt/bin"))
 
             // Write resolv.conf from system DNS (fallback to 8.8.8.8)
             refreshDns()
@@ -167,8 +215,8 @@ class RootfsManager private constructor(private val context: Context) {
             // Markers last: isInstalled must only turn true once extraction
             // and finalization have fully succeeded, so a failed install is
             // retried from scratch instead of being trusted forever.
-            archFile.writeText(ARCH)
-            distroFile.writeText(DISTRO)
+            if (prepareRootfsWrite(archFile)) archFile.writeText(ARCH)
+            if (prepareRootfsWrite(distroFile)) distroFile.writeText(DISTRO)
 
             // Flag a fresh install so MirrorSpeedTestViewModel.autoDetectOnceIfNeeded()
             // picks the fastest mirror for each category on first boot.
@@ -212,7 +260,9 @@ class RootfsManager private constructor(private val context: Context) {
      * Reset rootfs. Optionally keeps user data (/root).
      * Returns the backup directory if keepUserData is true, null otherwise.
      */
-    suspend fun reset(keepUserData: Boolean = false): File? = withContext(Dispatchers.IO) {
+    suspend fun reset(keepUserData: Boolean = false): File? = installMutex.withLock { resetLocked(keepUserData) }
+
+    private suspend fun resetLocked(keepUserData: Boolean = false): File? = withContext(Dispatchers.IO) {
         var backupDir: File? = null
 
         if (keepUserData) {
@@ -225,7 +275,7 @@ class RootfsManager private constructor(private val context: Context) {
         }
 
         rootfsDir.deleteRecursively()
-        installIfNeeded()
+        installIfNeededLocked()
 
         // Restore user data
         if (backupDir != null && backupDir.exists()) {
@@ -255,7 +305,9 @@ class RootfsManager private constructor(private val context: Context) {
     /**
      * Restore user data from a backup directory into /root.
      */
-    suspend fun restoreUserData(backupDir: File) = withContext(Dispatchers.IO) {
+    suspend fun restoreUserData(backupDir: File) = installMutex.withLock { restoreUserDataLocked(backupDir) }
+
+    private suspend fun restoreUserDataLocked(backupDir: File) = withContext(Dispatchers.IO) {
         if (!backupDir.exists()) return@withContext
         val rootHome = File(rootfsDir, "root")
         rootHome.mkdirs()
@@ -352,9 +404,10 @@ class RootfsManager private constructor(private val context: Context) {
     private fun writeResolvConf(content: String) {
         try {
             val file = File(rootfsDir, "etc/resolv.conf")
+            // [audit2-C2] Never read/write through a guest-planted symlink.
+            if (!prepareRootfsWrite(file)) return
             // [FIX-261029-05] Unchanged: nothing to write, nothing to tell.
             if (file.isFile && runCatching { file.readText() }.getOrNull() == content) return
-            file.parentFile?.mkdirs()
             file.writeText(content)
             Log.i(TAG, "[DNS] resolv.conf updated:\n$content")
             // The shell's transparent forwarding takes its resolver list from
@@ -384,6 +437,7 @@ class RootfsManager private constructor(private val context: Context) {
     private fun configureUbuntuGuest() {
         if (!rootfsDir.exists()) return
         val deb822 = File(rootfsDir, "etc/apt/sources.list.d/ubuntu.sources")
+        if (Files.isSymbolicLink(deb822.toPath())) deb822.delete()
         if (deb822.exists()) {
             val disabled = File(rootfsDir, "etc/apt/sources.list.d/ubuntu.sources.disabled")
             if (disabled.exists()) disabled.delete()
@@ -396,6 +450,7 @@ class RootfsManager private constructor(private val context: Context) {
         // (see PRootKernel), and tools that drop privileges still need them.
         for (rel in listOf("tmp", "var/tmp")) {
             val dir = File(rootfsDir, rel)
+            if (Files.isSymbolicLink(dir.toPath())) dir.delete()
             if (!dir.exists()) dir.mkdirs()
             dir.setReadable(true, false)
             dir.setWritable(true, false)
@@ -403,8 +458,7 @@ class RootfsManager private constructor(private val context: Context) {
         }
 
         val hosts = File(rootfsDir, "etc/hosts")
-        if (!hosts.exists() || hosts.length() < 8) {
-            hosts.parentFile?.mkdirs()
+        if ((!hosts.exists() || hosts.length() < 8) && prepareRootfsWrite(hosts)) {
             hosts.writeText("127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n")
         }
         installBundledAndroidSdkTools()
@@ -440,21 +494,32 @@ class RootfsManager private constructor(private val context: Context) {
                         }
                         val out = File(rootfsDir, destRel)
                         if (entry.isDirectory || name.endsWith("/")) {
-                            out.mkdirs()
+                            prepareRootfsDir(out)
                             continue
                         }
-                        out.parentFile?.mkdirs()
+                        if (!prepareRootfsWrite(out)) {
+                            // Drain the entry without writing it anywhere.
+                            val drain = ByteArray(8192)
+                            while (zis.read(drain) >= 0) { /* discard */ }
+                            continue
+                        }
                         out.outputStream().use { zis.copyTo(it) }
                         out.setExecutable(true, false)
                     }
                 }
             }
-            File(rootfsDir, "opt/android-sdk/build-tools/$SDK_BUILD_TOOLS_REV/source.properties")
-                .writeText("Pkg.UserSrc=false\nPkg.Revision=$SDK_BUILD_TOOLS_REV\n")
-            File(rootfsDir, "opt/android-sdk/platform-tools/source.properties")
-                .writeText("Pkg.UserSrc=false\nPkg.Revision=$SDK_BUILD_TOOLS_REV\n")
+            for (rel in listOf(
+                "opt/android-sdk/build-tools/$SDK_BUILD_TOOLS_REV/source.properties",
+                "opt/android-sdk/platform-tools/source.properties",
+            )) {
+                val props = File(rootfsDir, rel)
+                if (prepareRootfsWrite(props)) {
+                    props.writeText("Pkg.UserSrc=false\nPkg.Revision=$SDK_BUILD_TOOLS_REV\n")
+                }
+            }
             val gradleProps = File(rootfsDir, "root/.gradle/gradle.properties")
-            gradleProps.parentFile?.mkdirs()
+            if (!prepareRootfsWrite(gradleProps)) return
+            // (inside input.use try; return exits installBundledAndroidSdkTools)
             val override =
                 "android.aapt2FromMavenOverride=/opt/android-sdk/build-tools/$SDK_BUILD_TOOLS_REV/aapt2"
             val existing = if (gradleProps.exists()) gradleProps.readText() else ""
@@ -463,8 +528,7 @@ class RootfsManager private constructor(private val context: Context) {
                     if (existing.isEmpty() || existing.endsWith("\n")) "$override\n" else "\n$override\n",
                 )
             }
-            marker.parentFile?.mkdirs()
-            marker.writeText("$SDK_BUILD_TOOLS_REV\n")
+            if (prepareRootfsWrite(marker)) marker.writeText("$SDK_BUILD_TOOLS_REV\n")
             Log.i(TAG, "Installed bundled aarch64 SDK tools $SDK_BUILD_TOOLS_REV")
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to install bundled aarch64 SDK tools: ${t.message}", t)
@@ -562,7 +626,7 @@ class RootfsManager private constructor(private val context: Context) {
             Log.w(TAG, "[CA] AndroidCAStore export failed: ${t.message}")
         }
         val guestCerts = File(rootfsDir, "etc/ssl/certs")
-        guestCerts.mkdirs()
+        if (!prepareRootfsDir(guestCerts)) return
         var source = "AndroidCAStore"
         if (pem.length < 2048) {
             for (dirPath in HOST_CA_DIRS) {
@@ -585,6 +649,7 @@ class RootfsManager private constructor(private val context: Context) {
             return
         }
         val dest = File(guestCerts, "ca-certificates.crt")
+        if (!prepareRootfsWrite(dest)) return
         dest.writeText(pem.toString())
         dest.setReadable(true, false)
         val copies = listOf(
@@ -593,13 +658,13 @@ class RootfsManager private constructor(private val context: Context) {
         )
         for (copy in copies) {
             try {
-                copy.parentFile?.mkdirs()
+                if (!prepareRootfsWrite(copy)) continue
                 dest.copyTo(copy, overwrite = true)
             } catch (t: Throwable) {
                 Log.w(TAG, "[CA] failed to copy bundle to ${copy.name}: ${t.message}")
             }
         }
-        File(rootfsDir, "usr/local/share/ca-certificates").mkdirs()
+        prepareRootfsDir(File(rootfsDir, "usr/local/share/ca-certificates"))
         Log.i(TAG, "[CA] injected $source (${pem.length} bytes) → ${dest.absolutePath}")
     }
 
@@ -658,7 +723,9 @@ class RootfsManager private constructor(private val context: Context) {
         for (f in files) {
             if (!f.isFile || f.length() == 0L) continue
             try {
-                f.copyTo(File(guestCerts, f.name), overwrite = true)
+                val target = File(guestCerts, f.name)
+                if (!prepareRootfsWrite(target)) continue
+                f.copyTo(target, overwrite = true)
                 n++
             } catch (_: Exception) {
             }
@@ -698,7 +765,7 @@ class RootfsManager private constructor(private val context: Context) {
                 // zoneinfo works for glibc just as well.
                 target.copyTo(localtime, overwrite = true)
             }
-            tzFile.writeText("$zoneId\n")
+            if (prepareRootfsWrite(tzFile)) tzFile.writeText("$zoneId\n")
             Log.i(TAG, "[TzSync] /etc/localtime -> $want (device zone $zoneId)")
         } catch (t: Throwable) {
             Log.w(TAG, "[TzSync] failed to align /etc/localtime with $zoneId: ${t.message}")
@@ -718,12 +785,14 @@ class RootfsManager private constructor(private val context: Context) {
      */
     private fun lockMcpCliLibReadOnly(): Int {
         val libDir = File(rootfsDir, "usr/local/lib/minis-mcp-cli")
-        if (!libDir.isDirectory) return 0
+        if (Files.isSymbolicLink(libDir.toPath()) || !libDir.isDirectory) return 0
         var count = 0
         // walkBottomUp so child files are locked before their parent dir loses
         // write — dir mode doesn't gate chmod of already-visited children, but
         // bottom-up keeps the intent clear and avoids any traversal surprise.
         for (f in libDir.walkBottomUp()) {
+            // [audit2-C2] chmod follows symlinks; never touch a planted link's target.
+            if (Files.isSymbolicLink(f.toPath())) continue
             f.setWritable(false, false)
             f.setReadable(true, false)
             if (f.isDirectory) f.setExecutable(true, false)
@@ -774,7 +843,10 @@ class RootfsManager private constructor(private val context: Context) {
         if (entries.isEmpty()) {
             // Leaf: asset is a file. Copy it.
             val dest = File(targetBase, prefix)
-            dest.parentFile?.mkdirs()
+            // [audit2-C2] Overlay runs every boot over a guest-writable tree:
+            // refuse a parent chain escaping the rootfs, replace a planted
+            // final symlink with a regular file.
+            if (!prepareRootfsWrite(dest)) return 0
             // [T-mcp-cli-readonly-android] A prior boot may have set this file
             // (and its dir) read-only — the minis-mcp-cli lib subtree, locked
             // below. Re-open both writable before overwriting, otherwise an app
@@ -1099,11 +1171,12 @@ class RootfsManager private constructor(private val context: Context) {
 
         /** [T-git-createobject-rename] Apply [migrateGitConfigText] to [file] in place; 0 when it is absent. */
         internal fun migrateGitConfigFile(file: File): Int {
-            if (!file.isFile) return 0
+            if (Files.isSymbolicLink(file.toPath()) || !file.isFile) return 0
             return try {
                 val (migrated, removed) = migrateGitConfigText(file.readText())
                 if (removed > 0) {
                     val tmp = File(file.parentFile, "${file.name}.minis-tmp")
+                    if (Files.isSymbolicLink(tmp.toPath())) tmp.delete()
                     tmp.writeText(migrated)
                     if (!tmp.renameTo(file)) {
                         file.writeText(migrated)

@@ -152,7 +152,14 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
      */
     private val tabLocks = ConcurrentHashMap<Int, Mutex>()
 
-    private fun lockForTab(id: Int): Mutex = tabLocks.getOrPut(id) { Mutex() }
+    private fun lockForTab(id: Int): Mutex {
+        // [audit2-B2] ConcurrentHashMap.getOrPut is NOT atomic (Kotlin
+        // extension): two concurrent first calls for one tab each built a
+        // Mutex and both drove the same WebView. putIfAbsent is atomic.
+        tabLocks[id]?.let { return it }
+        val fresh = Mutex()
+        return tabLocks.putIfAbsent(id, fresh) ?: fresh
+    }
 
     /**
      * (GH#245) new tab id → note for the model that the tab it named was
@@ -420,6 +427,17 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
     /** Tabs currently attributed to [owner], ascending. */
     internal fun tabIdsOwnedBy(owner: String): List<Int> =
         tabOwner.filterValues { it == owner }.keys.sorted()
+
+    /**
+     * [audit2-B3] Forget a closed tab's ownership bookkeeping. Every close
+     * path must call this: window.close, UI close and idle eviction used to
+     * skip it, leaving a phantom owner that held the agent's tab quota
+     * (new_tab permanently refused) and made hold/UA report "no tab".
+     */
+    private fun forgetOwnership(tabId: Int) {
+        tabOwner.remove(tabId)
+        lastTabByOwner.entries.removeAll { it.value == tabId }
+    }
 
     /**
      * The error an agent gets for touching someone else's tab.
@@ -966,12 +984,35 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
                 ownershipViolation(input.tabId) ?: handleSetViewport(input, owner)
             BrowserAction.SET_USER_AGENT ->
                 ownershipViolation(input.tabId) ?: handleSetUserAgent(input, owner)
-            BrowserAction.RESTORE_TABS -> restoreTabs(owner)
+            // [audit2-B5] Profile/chat-wide actions: restore_tabs replays
+            // the CHAT's saved URLs, keep_alive exports the whole cookie
+            // jar for an arbitrary URL into a workspace env file, and
+            // clear_site_data wipes every login in the profile. None can
+            // be scoped to one agent's tab, so subagents don't get them.
+            BrowserAction.RESTORE_TABS ->
+                if (isPrivileged(owner)) restoreTabs(owner)
+                else BrowserActionResult.error("restore_tabs restores the main chat's saved tabs and is not available to subagents")
+            BrowserAction.CLEAR_SITE_DATA -> when {
+                !isPrivileged(owner) -> BrowserActionResult.error(
+                    "clear_site_data wipes the whole browser profile (all logins) and is not available to subagents",
+                )
+                // Run under the target tab's serial lock like any other
+                // action on it; only an empty pool acquires (creates) one.
+                _tabs.value.isNotEmpty() -> executeSerialized(
+                    input.tabId?.takeIf { id -> _tabs.value.any { it.id == id } }
+                        ?: _selectedTabId.value.takeIf { id -> _tabs.value.any { it.id == id } }
+                        ?: _tabs.value.first().id,
+                    input,
+                )
+                else -> runAcquiredAction(input, implicitTab = false, owner = owner)
+            }
             BrowserAction.RECORD_START -> recordStart(input)
             BrowserAction.RECORD_STOP -> recordStop()
             BrowserAction.RUN_MACRO -> runMacro(input, singleTab, owner)
             BrowserAction.LIST_MACROS -> listMacros()
-            BrowserAction.KEEP_ALIVE -> keepAlive(input)
+            BrowserAction.KEEP_ALIVE ->
+                if (isPrivileged(owner)) keepAlive(input)
+                else BrowserActionResult.error("keep_alive exports the browser profile's cookie jar and is not available to subagents")
             BrowserAction.EXPORT_MACRO -> exportMacro(input)
             BrowserAction.HOLD_TAB ->
                 ownershipViolation(input.tabId) ?: holdTab(input, owner)
@@ -1156,7 +1197,15 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             // budget. A deadline hit, or a cancellation that arrives after the
             // action had already run a long time (the CLI giving up at 90s),
             // flags the tab; the next acquireTab then rebuilds it.
+            // [audit2-B6] Deadline follows the action's own budget
+            // (wait_* up to 120s, execute_js up to 300s); the flat 75s
+            // ceiling rebuilt healthy long-waiting tabs. suspectMs tracks
+            // the deadline so a user Stop during a legitimate long wait
+            // does not mark the tab wedged either.
+            val deadlineMs = BrowserActionGuard.deadlineFor(input.action, input.timeoutMs)
             val outcome = BrowserActionGuard.runGuarded(
+                deadlineMs = deadlineMs,
+                suspectMs = deadlineMs,
                 onSuspect = { reason -> tab.manager.markWedged(reason) },
             ) { tab.manager.execute(input) }
             val result = when (outcome) {
@@ -1165,9 +1214,19 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
                     withRebuildNote(
                         rebuildNote,
                         "Browser action '${input.action.value}' timed out on tab ${tab.id} after " +
-                            "${BrowserActionGuard.ACTION_DEAD_TIMEOUT_MS / 1000}s — the page stopped " +
+                            "${deadlineMs / 1000}s — the page stopped " +
                             "responding. The tab has been reset and will be rebuilt on your next " +
                             "browser call; retry the action." + networkTrailAppendix(tab),
+                    ),
+                )
+                // [audit2-B1] Tab closed/preempted mid-action: the preempt
+                // notice (when this was a reclaim) is the message the model
+                // should see; otherwise a plain retryable close error.
+                is BrowserActionGuard.Outcome.Disposed -> return BrowserActionResult.error(
+                    withRebuildNote(
+                        rebuildNote,
+                        consumePreemptNotice(tab.id)
+                            ?: "Browser tab ${tab.id} was closed while the action was running — retry on a new tab.",
                     ),
                 )
                 is BrowserActionGuard.Outcome.Wedged -> return BrowserActionResult.error(
@@ -1771,6 +1830,7 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             // close paths (closeTab / closeTabFromUI) are not re-entrant this
             // way and release inline.
             savedURLs.remove(closedId)
+            forgetOwnership(closedId)
             closing.manager.webView.post { releaseTabResources(closing) }
             saveState()
             Log.i(TAG, "window.close → removed tab $closedId")
@@ -1811,6 +1871,7 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
         // forget. A user closing tabs by hand is the most common way tabs go
         // away, so leaking here would defeat the cap in ordinary use.
         releaseTabResources(closing)
+        forgetOwnership(tabId)
         if (_selectedTabId.value == tabId && currentTabs.isNotEmpty()) {
             _selectedTabId.value = currentTabs.first().id
         }
@@ -1992,6 +2053,7 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             if (url.isNotEmpty()) savedURLs[tab.id] = url
             currentTabs.remove(tab)
             releaseTabResources(tab)
+            forgetOwnership(tab.id)
             postPoolNotice(
                 "Note: idle tab ${tab.id} (${url.take(60)}) was auto-closed after the idle timeout — " +
                     "list_tabs shows what's left.",
@@ -2229,9 +2291,13 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
     suspend fun setSessionViewport(width: Int, height: Int): Int {
         _sessionViewportWidth.value = width.coerceAtLeast(0)
         _sessionViewportHeight.value = height.coerceAtLeast(0)
-        val deferred = applyViewportToAllTabs()
-        saveState()
-        return deferred
+        // [audit2-B1] Persist even if applying aborts part-way: the session
+        // override above already changed, disk must not disagree.
+        try {
+            return applyViewportToAllTabs()
+        } finally {
+            saveState()
+        }
     }
 
     /**
@@ -2242,9 +2308,11 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
     suspend fun resetSessionViewport(): Int {
         _sessionViewportWidth.value = 0
         _sessionViewportHeight.value = 0
-        val deferred = applyViewportToAllTabs()
-        saveState()
-        return deferred
+        try {
+            return applyViewportToAllTabs()
+        } finally {
+            saveState()
+        }
     }
 
     /**
@@ -2291,6 +2359,9 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
                             // the post-reload `window.innerWidth/Height` instead of
                             // the stale pre-reload values.
                             tab.manager.reloadAndWait()
+                        } catch (_: BrowserTabDisposedException) {
+                            // [audit2-B1] This tab died mid-apply; the rest
+                            // still take the new size.
                         } finally {
                             tab.inUse = false
                             lock.unlock()

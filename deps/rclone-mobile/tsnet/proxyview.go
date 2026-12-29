@@ -54,9 +54,25 @@ type routeCache struct {
 var (
 	cacheMu     sync.Mutex
 	cache       routeCache
+	cacheGen    uint64 // bumped on Stop/Start: a refresh from the old node life must not reinstall its snapshot
 	refreshKick = make(chan struct{}, 1)
 	refreshOnce sync.Once
 )
+
+// clearRouteCache drops the snapshot and failure streak at a node
+// lifecycle boundary (Stop, and Start of a fresh node). Keeping the last
+// snapshot across Stop->Start would let Decide serve the OLD node's
+// exit/prefix view while the new node's Status fails: if the new node has
+// no exit node, that traffic leaks direct (fail-open) for up to
+// maxStatusFailures refreshes. The generation bump also voids any refresh
+// still in flight from before the boundary.
+func clearRouteCache() {
+	cacheMu.Lock()
+	cacheGen++
+	cache = routeCache{at: time.Now(), state: "Stopped",
+		short: map[string]bool{}, peers: map[string]*peerBrief{}, hosts: map[string][]netip.Addr{}}
+	cacheMu.Unlock()
+}
 
 const routeCacheTTL = 5 * time.Second
 
@@ -127,6 +143,9 @@ func currentRoutes() routeCache {
 }
 
 func refreshRoutes() {
+	cacheMu.Lock()
+	gen := cacheGen
+	cacheMu.Unlock()
 	next := routeCache{at: time.Now(), short: map[string]bool{}, peers: map[string]*peerBrief{}, hosts: map[string][]netip.Addr{}, state: "Stopped"}
 	mu.Lock()
 	s := srv
@@ -209,6 +228,12 @@ func refreshRoutes() {
 		}
 	}
 	cacheMu.Lock()
+	if gen != cacheGen {
+		// Stop/Start happened while this refresh was talking to the old
+		// node: its snapshot (kept or fresh) belongs to that life.
+		cacheMu.Unlock()
+		return
+	}
 	prev := cache
 	if statusErr != nil {
 		next = statusFailureSnapshot(prev, next, time.Now())

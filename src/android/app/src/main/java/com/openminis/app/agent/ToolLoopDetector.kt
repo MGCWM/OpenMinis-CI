@@ -118,8 +118,10 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
      * a concurrent batch of identical calls all checked against the same
      * history before any of them recorded, so the critical thresholds
      * could be bypassed by fan-out alone. check() reserves, record()
-     * (or [releasePending] for a call that never runs) releases, and the
-     * thresholds count other in-flight identical calls as already landed.
+     * releases, and the caller releases via [releasePending] in a finally
+     * around the whole dispatch so a Stop or exception between check and
+     * record cannot strand the reservation; the thresholds count other
+     * in-flight identical calls as already landed.
      */
     private val pending = HashMap<String, Pair<String, String>>() // id -> (toolName, argsHash)
     // warningKey -> last bucket index already emitted, used to throttle warnings

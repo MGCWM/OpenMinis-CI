@@ -64,15 +64,20 @@ class SuCommandTest {
     }
 
     @Test
-    fun probeRequiresUidZero() {
-        assertTrue(SuCommand.probeSucceeded(0, "uid=0(root) gid=0(root) groups=0(root)\n"))
-        org.junit.Assert.assertFalse(SuCommand.probeSucceeded(1, "Permission denied\n"))
-        org.junit.Assert.assertFalse(SuCommand.probeSucceeded(1, ""))
-        org.junit.Assert.assertFalse(SuCommand.probeSucceeded(124, "android-su: timed out after 60000ms\n"))
-        // A fake su that drops to the shell uid must not count as elevation.
-        org.junit.Assert.assertFalse(SuCommand.probeSucceeded(0, "uid=2000(shell) gid=2000(shell)\n"))
-        // uid=0 must be a whole field, not a substring of another uid.
-        org.junit.Assert.assertFalse(SuCommand.probeSucceeded(0, "uid=10000(u0_a100)\n"))
+    fun probeWrapperRefusalNeedsSentinelAndCode() {
+        val token = "tok-123"
+        assertTrue(SuCommand.probeRefused(125, "__minis_su_refused_tok-123\n", token))
+        org.junit.Assert.assertFalse(SuCommand.probeRefused(125, "Permission denied\n", token))
+        org.junit.Assert.assertFalse(SuCommand.probeRefused(1, "__minis_su_refused_tok-123\n", token))
+        org.junit.Assert.assertFalse(SuCommand.probeRefused(124, "android-su: timed out\n", token))
+        org.junit.Assert.assertFalse(SuCommand.probeRefused(125, "__minis_su_refused_other\n", token))
+    }
+
+    @Test
+    fun probeWrapperQuotesPayload() {
+        val wrapped = SuCommand.wrapWithProbe("echo hi", "tok")
+        assertTrue(wrapped.contains("exec /system/bin/sh -c 'echo hi'"))
+        assertTrue(wrapped.contains("__minis_su_refused_tok"))
     }
 
     @Test

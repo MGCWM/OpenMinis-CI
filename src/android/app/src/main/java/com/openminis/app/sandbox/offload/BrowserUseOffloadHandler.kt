@@ -96,9 +96,9 @@ class BrowserUseOffloadHandler(private val app: MinisApp) : NativeOffloadHandler
         val actionName = input.action.value
 
         // [T-android-browser-cli-own-pool] The caller's pool, not a shared one.
-        val pool = when (val r = BrowserCliPools.resolve(app, request.sessionId)) {
+        val pool = when (val r = BrowserCliPools.resolve(app, request.gateSessionId)) {
             is BrowserCliPools.Resolution.Found -> {
-                Log.i(TAG, "action=$actionName sid=${request.sessionId?.take(8)} pool=${r.via}")
+                Log.i(TAG, "action=$actionName sid=${request.gateSessionId?.take(8)} pool=${r.via}")
                 r.pool
             }
             is BrowserCliPools.Resolution.SessionGone -> return emitError(
@@ -109,7 +109,7 @@ class BrowserUseOffloadHandler(private val app: MinisApp) : NativeOffloadHandler
         }
         // The session whose /var/minis is mounted for this shell (the parent,
         // for a sub agent), so files land where the caller can read them.
-        val filesSid = request.sessionId?.let {
+        val filesSid = request.gateSessionId?.let {
             com.openminis.app.sandbox.ExecutionCoordinator.mountedSessionIdFor(it)
         }
 

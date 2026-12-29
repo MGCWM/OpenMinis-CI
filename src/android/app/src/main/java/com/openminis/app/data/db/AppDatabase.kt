@@ -30,16 +30,38 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
+
+        /**
+         * ADD COLUMN only when absent. Downgrade migrations are no-ops that
+         * LEAVE the newer columns in place, so re-upgrading re-runs the
+         * upgrade migration against a table that already has them; a bare
+         * ADD COLUMN then throws "duplicate column" on every open.
+         */
+        private fun addColumnIfMissing(
+            db: SupportSQLiteDatabase,
+            table: String,
+            column: String,
+            definition: String,
+        ) {
+            db.query("PRAGMA table_info($table)").use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0 && c.getString(nameIdx) == column) return
+                }
+            }
+            db.execSQL("ALTER TABLE $table ADD COLUMN $column $definition")
+        }
+
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE sessions ADD COLUMN last_message TEXT")
-                db.execSQL("ALTER TABLE sessions ADD COLUMN model_binding TEXT")
+                addColumnIfMissing(db, "sessions", "last_message", "TEXT")
+                addColumnIfMissing(db, "sessions", "model_binding", "TEXT")
             }
         }
 
         val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE messages ADD COLUMN reasoning_content TEXT")
+                addColumnIfMissing(db, "messages", "reasoning_content", "TEXT")
             }
         }
 
@@ -50,8 +72,8 @@ abstract class AppDatabase : RoomDatabase() {
          */
         val MIGRATION_4_5 = object : Migration(4, 5) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE compact_markers ADD COLUMN first_kept_message_id TEXT")
-                db.execSQL("ALTER TABLE compact_markers ADD COLUMN last_compacted_message_id TEXT")
+                addColumnIfMissing(db, "compact_markers", "first_kept_message_id", "TEXT")
+                addColumnIfMissing(db, "compact_markers", "last_compacted_message_id", "TEXT")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_compact_markers_first_kept_message_id ON compact_markers(first_kept_message_id)")
             }
         }
@@ -63,7 +85,7 @@ abstract class AppDatabase : RoomDatabase() {
          */
         val MIGRATION_5_6 = object : Migration(5, 6) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE sessions ADD COLUMN thinking_override TEXT")
+                addColumnIfMissing(db, "sessions", "thinking_override", "TEXT")
             }
         }
 
@@ -104,7 +126,7 @@ abstract class AppDatabase : RoomDatabase() {
          */
         val MIGRATION_7_8 = object : Migration(7, 8) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE compact_markers ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+                addColumnIfMissing(db, "compact_markers", "version", "INTEGER NOT NULL DEFAULT 1")
             }
         }
 
@@ -164,7 +186,7 @@ abstract class AppDatabase : RoomDatabase() {
          */
         val MIGRATION_9_10 = object : Migration(9, 10) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE messages ADD COLUMN error_info TEXT")
+                addColumnIfMissing(db, "messages", "error_info", "TEXT")
             }
         }
 
@@ -199,7 +221,7 @@ abstract class AppDatabase : RoomDatabase() {
                     )
                     """.trimIndent(),
                 )
-                db.execSQL("ALTER TABLE sessions ADD COLUMN folder_id TEXT")
+                addColumnIfMissing(db, "sessions", "folder_id", "TEXT")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_sessions_folder_id ON sessions(folder_id)")
             }
         }
@@ -207,14 +229,14 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // sessions: add iOS-parity columns
-                db.execSQL("ALTER TABLE sessions ADD COLUMN source TEXT")
-                db.execSQL("ALTER TABLE sessions ADD COLUMN memory_enabled INTEGER NOT NULL DEFAULT 1")
-                db.execSQL("ALTER TABLE sessions ADD COLUMN pinned_at INTEGER")
-                db.execSQL("ALTER TABLE sessions ADD COLUMN edit_count INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "sessions", "source", "TEXT")
+                addColumnIfMissing(db, "sessions", "memory_enabled", "INTEGER NOT NULL DEFAULT 1")
+                addColumnIfMissing(db, "sessions", "pinned_at", "INTEGER")
+                addColumnIfMissing(db, "sessions", "edit_count", "INTEGER NOT NULL DEFAULT 0")
 
                 // messages: add iOS-parity columns
-                db.execSQL("ALTER TABLE messages ADD COLUMN stream_interrupt_count INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE messages ADD COLUMN updated_at INTEGER")
+                addColumnIfMissing(db, "messages", "stream_interrupt_count", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "messages", "updated_at", "INTEGER")
 
                 // compact_markers: new table mirroring iOS
                 db.execSQL("""
@@ -245,10 +267,10 @@ abstract class AppDatabase : RoomDatabase() {
          */
         val MIGRATION_11_12 = object : Migration(11, 12) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE messages ADD COLUMN model_id TEXT")
-                db.execSQL("ALTER TABLE messages ADD COLUMN model_display_name TEXT")
-                db.execSQL("ALTER TABLE messages ADD COLUMN provider_type TEXT")
-                db.execSQL("ALTER TABLE messages ADD COLUMN provider_instance_id TEXT")
+                addColumnIfMissing(db, "messages", "model_id", "TEXT")
+                addColumnIfMissing(db, "messages", "model_display_name", "TEXT")
+                addColumnIfMissing(db, "messages", "provider_type", "TEXT")
+                addColumnIfMissing(db, "messages", "provider_instance_id", "TEXT")
             }
         }
 
@@ -318,8 +340,8 @@ abstract class AppDatabase : RoomDatabase() {
          */
         val MIGRATION_12_13 = object : Migration(12, 13) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT")
-                db.execSQL("ALTER TABLE sessions ADD COLUMN parent_tool_use_id TEXT")
+                addColumnIfMissing(db, "sessions", "parent_session_id", "TEXT")
+                addColumnIfMissing(db, "sessions", "parent_tool_use_id", "TEXT")
             }
         }
 
@@ -384,7 +406,7 @@ abstract class AppDatabase : RoomDatabase() {
          */
         val MIGRATION_14_15 = object : Migration(14, 15) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE messages ADD COLUMN sent_time TEXT")
+                addColumnIfMissing(db, "messages", "sent_time", "TEXT")
             }
         }
 
@@ -409,8 +431,8 @@ abstract class AppDatabase : RoomDatabase() {
          */
         val MIGRATION_15_16 = object : Migration(15, 16) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE folders ADD COLUMN auto_assign INTEGER")
-                db.execSQL("ALTER TABLE sessions ADD COLUMN folder_source TEXT")
+                addColumnIfMissing(db, "folders", "auto_assign", "INTEGER")
+                addColumnIfMissing(db, "sessions", "folder_source", "TEXT")
             }
         }
 
@@ -433,7 +455,7 @@ abstract class AppDatabase : RoomDatabase() {
          */
         val MIGRATION_16_17 = object : Migration(16, 17) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE sessions ADD COLUMN lineage TEXT")
+                addColumnIfMissing(db, "sessions", "lineage", "TEXT")
             }
         }
 
@@ -457,7 +479,7 @@ abstract class AppDatabase : RoomDatabase() {
          */
         val MIGRATION_17_18 = object : Migration(17, 18) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE sessions ADD COLUMN category_source TEXT")
+                addColumnIfMissing(db, "sessions", "category_source", "TEXT")
             }
         }
 

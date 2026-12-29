@@ -84,12 +84,12 @@ class ScheduledTaskOffloadHandler(private val context: Context) : NativeOffloadH
                     // chat the user never sees while `create` still reported
                     // "IN THIS CHAT". iOS resolves the caller the same way
                     // (7effb6f2f; a helper runs under its parent's fs_context).
-                    val caller = OffloadCallerSession.resolve(request.sessionId)
+                    val caller = OffloadCallerSession.resolve(request.gateSessionId)
                     AppLogger.info(TAG, "create caller=${caller.sid?.take(8) ?: "nil"} via=${caller.source}")
                     handleCreate(args, caller.sid) { path ->
                         // [FEAT-261111-07] Resolved like the shell sees it: its
                         // cwd, and the caller chat's own /var/minis mounts.
-                        readPromptFile(path, request.cwd, caller.sid ?: request.sessionId)
+                        readPromptFile(path, request.cwd, caller.sid ?: request.gateSessionId)
                     }
                 }
                 "delete", "remove", "rm" -> handleDelete(args)

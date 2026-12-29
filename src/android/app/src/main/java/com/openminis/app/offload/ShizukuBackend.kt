@@ -217,32 +217,44 @@ class ShizukuBackend(private val appContext: Context) {
             "shizuku.newProcess returned ${procAny.javaClass.name}, not java.lang.Process",
         )
 
-        val out = StringBuilder()
-        val err = StringBuilder()
-        // [audit-33] Drain fully but retain only the first
-        // MAX_PROCESS_OUTPUT_BYTES per stream: unbounded StringBuilders let
-        // a chatty privileged command (`yes`, a huge dump) OOM the app.
-        fun drain(stream: java.io.InputStream?, into: StringBuilder) {
+        // [audit-r2] Output is banked incrementally, chunk by chunk, not
+        // appended at EOF: when a grandchild inherits the pipe and keeps
+        // it open past the timeout, the drain thread is still blocked in
+        // read() at join time and everything produced so far used to be
+        // lost (empty output + 124). Retain only the first
+        // MAX_PROCESS_OUTPUT_BYTES per stream ([audit-33] OOM cap) but
+        // keep draining/discarding past it.
+        class BankedOutput {
+            private val kept = java.io.ByteArrayOutputStream()
+            @Volatile var total = 0L
+                private set
+            fun add(chunk: ByteArray, n: Int) {
+                synchronized(kept) {
+                    total += n
+                    val room = MAX_PROCESS_OUTPUT_BYTES - kept.size()
+                    if (room > 0) kept.write(chunk, 0, minOf(n, room))
+                }
+            }
+            fun text(): String {
+                val bytes = synchronized(kept) { kept.toByteArray() }
+                var text = bytes.toString(Charsets.UTF_8)
+                if (total > MAX_PROCESS_OUTPUT_BYTES) {
+                    if (text.isNotEmpty() && !text.endsWith("\n")) text += "\n"
+                    text += "[output truncated at $MAX_PROCESS_OUTPUT_BYTES bytes; $total bytes total]\n"
+                }
+                return text
+            }
+        }
+        val out = BankedOutput()
+        val err = BankedOutput()
+        fun drain(stream: java.io.InputStream?, into: BankedOutput) {
             runCatching {
                 stream?.use { s ->
-                    val kept = java.io.ByteArrayOutputStream()
                     val chunk = ByteArray(8192)
-                    var total = 0L
                     while (true) {
                         val n = s.read(chunk)
                         if (n < 0) break
-                        total += n
-                        val room = MAX_PROCESS_OUTPUT_BYTES - kept.size()
-                        if (room > 0) kept.write(chunk, 0, minOf(n, room))
-                    }
-                    synchronized(into) {
-                        into.append(kept.toString(Charsets.UTF_8.name()))
-                        if (total > MAX_PROCESS_OUTPUT_BYTES) {
-                            if (into.isNotEmpty() && into.last() != '\n') into.append('\n')
-                            into.append(
-                                "[output truncated at $MAX_PROCESS_OUTPUT_BYTES bytes; $total bytes total]\n",
-                            )
-                        }
+                        into.add(chunk, n)
                     }
                 }
             }
@@ -283,7 +295,7 @@ class ShizukuBackend(private val appContext: Context) {
             runCatching { proc.destroy() }
             runCatching { outThread.join(2000) }
             runCatching { errThread.join(2000) }
-            return ShizukuManager.ProcessResult(1, out.toString().trimEnd('\n'), (err.toString().trimEnd('\n') + "\nwaitFor failed: ${t.message}").trim())
+            return ShizukuManager.ProcessResult(1, out.text().trimEnd('\n'), (err.text().trimEnd('\n') + "\nwaitFor failed: ${t.message}").trim())
         }
 
         if (!exited) {
@@ -291,13 +303,13 @@ class ShizukuBackend(private val appContext: Context) {
             runCatching { outThread.join(2000) }
             runCatching { errThread.join(2000) }
             // Linux convention: 124 = command timed out (coreutils `timeout`).
-            return ShizukuManager.ProcessResult(124, out.toString().trimEnd('\n'), err.toString().trimEnd('\n'))
+            return ShizukuManager.ProcessResult(124, out.text().trimEnd('\n'), err.text().trimEnd('\n'))
         }
 
         runCatching { outThread.join(2000) }
         runCatching { errThread.join(2000) }
         val rc = runCatching { proc.exitValue() }.getOrDefault(-1)
-        return ShizukuManager.ProcessResult(rc, out.toString().trimEnd('\n'), err.toString().trimEnd('\n'))
+        return ShizukuManager.ProcessResult(rc, out.text().trimEnd('\n'), err.text().trimEnd('\n'))
     }
 
     companion object {

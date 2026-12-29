@@ -376,17 +376,19 @@ class CopilotOAuthManager(
     }
 
     /**
-     * Clear both tiers. The base [logout] only knows its own keys, so the
+     * Clear both tiers. The base logout only knows its own keys, so the
      * Copilot-specific ones are blanked here — leaving a stale GitHub token
      * behind would silently re-authenticate a user who just signed out.
      */
-    fun logoutCopilot() {
+    override fun logout() {
         saveOAuthString(KEY_GITHUB_TOKEN, "")
         saveOAuthString(KEY_SESSION_TOKEN, "")
         saveOAuthString(KEY_SESSION_EXPIRES, "")
-        logout()
+        super.logout()
         Log.i(TAG, "Copilot credentials cleared (instance: $instanceId)")
     }
+
+    fun logoutCopilot() = logout()
 
     // ── Model list ───────────────────────────────────────────────────────
 

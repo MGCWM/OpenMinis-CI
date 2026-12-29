@@ -274,6 +274,11 @@ func (x *XMap) udpDestination(port int) (xmapDest, time.Time, int64, error) {
 
 // readBack relays what the destination sends to the guest's port.
 func (s *xudpSession) readBack(ln *net.UDPConn) {
+	// Any exit (destination conn read/write error) evicts the session:
+	// left in the map it would keep absorbing guest datagrams into a dead
+	// conn, each one refreshing lastUsed so idle sweep never reaps it.
+	// evictSession is a no-op when another path already unmapped/closed it.
+	defer s.x.evictSession(s, "read error")
 	buf := make([]byte, udpMaxDatagram)
 	for {
 		n, err := s.conn.Read(buf)

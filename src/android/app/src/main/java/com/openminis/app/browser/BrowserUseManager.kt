@@ -251,16 +251,20 @@ class BrowserUseManager(
         WebViewNetworkProxy.endGoogleAuthOverride(borrowToken)
         // [fix24-W3] Drop every document-start handle this tab registered.
         releaseDocumentStartArtifacts()
-        // [audit-25] Cancel every navigation waiter, not just the latest:
+        // [audit-25] End every navigation waiter, not just the latest:
         // a superseded wait must not hang to its budget after teardown.
-        navigationWaiters.forEach { it.cancel() }
+        // [audit2-B1] Complete exceptionally with a NON-cancellation error:
+        // cancel() made a reclaim look exactly like the user pressing Stop,
+        // bypassing the pool's preempt retry notice.
+        val disposed = BrowserTabDisposedException()
+        navigationWaiters.forEach { it.completeExceptionally(disposed) }
         navigationWaiters.clear()
         // Answer a parked file chooser so the page/renderer is not left
         // waiting on a callback nobody will ever invoke.
         pendingFileChooser?.onReceiveValue(null)
         pendingFileChooser = null
         synchronized(asyncJsLock) {
-            asyncJsPending.values.forEach { it.cancel() }
+            asyncJsPending.values.forEach { it.completeExceptionally(disposed) }
             asyncJsPending.clear()
         }
         synchronized(blobTokenLock) { pendingBlobTokens.clear() }
@@ -325,30 +329,54 @@ class BrowserUseManager(
     private data class UploadFile(val name: String, val file: File)
 
     /**
+     * [audit2-B4] Resolve [relative] under [base], or null when the
+     * canonical result escapes [base] (`../../` segments, or a symlink
+     * inside the workspace pointing at app-private files). upload_file and
+     * script_file used to join the raw remainder, so a browser-only
+     * subagent could upload another session's files to a page or read any
+     * small host file as JS. Same canonical-containment pattern as the
+     * blob-download / OffloadGuestFile checks.
+     */
+    private fun containedFile(base: File, relative: String): File? {
+        val root = runCatching { base.canonicalFile }.getOrNull() ?: return null
+        val file = runCatching { File(root, relative).canonicalFile }.getOrNull() ?: return null
+        return if (file.path == root.path || file.path.startsWith(root.path + File.separator)) file else null
+    }
+
+    /** Guest `/var/minis/…` (or workspace-relative) path -> contained host file. */
+    private fun resolveGuestFile(path: String): File? {
+        val ctx = appContext ?: return null
+        val sid = sessionIdProvider()
+        fun sessionDir(kind: String): File? =
+            sid?.let { com.openminis.app.sandbox.SessionMounts.sessionDir(ctx.filesDir, it, kind) }
+        val (base, relative) = when {
+            path.startsWith("/var/minis/workspace/") ->
+                (sessionDir("workspace") ?: return null) to path.removePrefix("/var/minis/workspace/")
+            path.startsWith("/var/minis/attachments/") ->
+                (sessionDir("attachments") ?: return null) to path.removePrefix("/var/minis/attachments/")
+            path.startsWith("/var/minis/shared/") ->
+                File(ctx.filesDir, "minis-global/shared") to path.removePrefix("/var/minis/shared/")
+            path.startsWith("/") -> return null
+            else -> (sessionDir("workspace") ?: return null) to path
+        }
+        return containedFile(base, relative)
+    }
+
+    /**
      * Resolve the agent's `/var/minis/…` paths (or workspace-relative paths)
      * to host files. The per-session workspace and attachments live under
      * `minis-sessions/<sid>/`, shared under `minis-global/shared`.
      */
     private fun resolveUploadFiles(paths: List<String>): Pair<List<UploadFile>, List<String>> {
-        val ctx = appContext ?: return emptyList<UploadFile>() to paths
-        val sid = sessionIdProvider()
+        if (appContext == null) return emptyList<UploadFile>() to paths
         val files = mutableListOf<UploadFile>()
         val missing = mutableListOf<String>()
-        fun sessionDir(kind: String): File? =
-            sid?.let { com.openminis.app.sandbox.SessionMounts.sessionDir(ctx.filesDir, it, kind) }
         for (raw in paths) {
             val path = raw.trim()
             if (path.isEmpty()) continue
-            val file: File? = when {
-                path.startsWith("/var/minis/workspace/") ->
-                    sessionDir("workspace")?.let { File(it, path.removePrefix("/var/minis/workspace/")) }
-                path.startsWith("/var/minis/attachments/") ->
-                    sessionDir("attachments")?.let { File(it, path.removePrefix("/var/minis/attachments/")) }
-                path.startsWith("/var/minis/shared/") ->
-                    File(File(ctx.filesDir, "minis-global/shared"), path.removePrefix("/var/minis/shared/"))
-                path.startsWith("/") -> null
-                else -> sessionDir("workspace")?.let { File(it, path) }
-            }
+            // [audit2-B4] Canonical containment: `..` must not climb out of
+            // the workspace/attachments/shared root it named.
+            val file: File? = resolveGuestFile(path)
             if (file == null || !file.isFile) {
                 missing.add(raw)
                 continue
@@ -3395,22 +3423,11 @@ class BrowserUseManager(
      * upload_file. Returns null (with the reason) when unresolvable.
      */
     private fun resolveScriptFile(raw: String): Pair<File?, String?> {
-        val ctx = appContext ?: return null to "no session context for path resolution"
-        val sid = sessionIdProvider()
+        if (appContext == null) return null to "no session context for path resolution"
         val path = raw.trim()
         if (path.isEmpty()) return null to "empty path"
-        fun sessionDir(kind: String): File? =
-            sid?.let { com.openminis.app.sandbox.SessionMounts.sessionDir(ctx.filesDir, it, kind) }
-        val file: File? = when {
-            path.startsWith("/var/minis/workspace/") ->
-                sessionDir("workspace")?.let { File(it, path.removePrefix("/var/minis/workspace/")) }
-            path.startsWith("/var/minis/attachments/") ->
-                sessionDir("attachments")?.let { File(it, path.removePrefix("/var/minis/attachments/")) }
-            path.startsWith("/var/minis/shared/") ->
-                File(File(ctx.filesDir, "minis-global/shared"), path.removePrefix("/var/minis/shared/"))
-            path.startsWith("/") -> null
-            else -> sessionDir("workspace")?.let { File(it, path) }
-        }
+        // [audit2-B4] Canonical containment, same as upload_file.
+        val file: File? = resolveGuestFile(path)
         if (file == null) {
             return null to "path not under /var/minis/{workspace,attachments,shared} (got: $path)"
         }
@@ -3620,6 +3637,10 @@ class BrowserUseManager(
             } else {
                 BrowserActionResult(text = raw)
             }
+        } catch (e: BrowserTabDisposedException) {
+            // [audit2-B1] Not a JS error — let the pool surface the
+            // close/preempt notice instead of masking it.
+            throw e
         } catch (e: Exception) {
             BrowserActionResult.error("JavaScript error: ${e.message}")
         } finally {
@@ -3957,7 +3978,13 @@ class BrowserUseManager(
             if (expireNavigationWaiter(deferred)) _isLoading.value = false
         }
         handler.postDelayed(timeoutRunnable, NAVIGATION_TIMEOUT_MS)
-        try { deferred.await() } finally {
+        try {
+            deferred.await()
+        } catch (_: BrowserTabDisposedException) {
+            // [audit2-B1] Tab died mid-wait: the wait is over, not cancelled.
+            // Callers (viewport apply, blank-page load) proceed; the next
+            // execute on this tab fails fast and the pool reports the close.
+        } finally {
             handler.removeCallbacks(timeoutRunnable)
             navigationWaiters.remove(deferred)
         }
@@ -3986,7 +4013,13 @@ class BrowserUseManager(
             if (expireNavigationWaiter(deferred)) _isLoading.value = false
         }
         handler.postDelayed(timeoutRunnable, NAVIGATION_TIMEOUT_MS)
-        try { deferred.await() } finally {
+        try {
+            deferred.await()
+        } catch (_: BrowserTabDisposedException) {
+            // [audit2-B1] Tab died mid-wait: the wait is over, not cancelled.
+            // Callers (viewport apply, blank-page load) proceed; the next
+            // execute on this tab fails fast and the pool reports the close.
+        } finally {
             handler.removeCallbacks(timeoutRunnable)
             navigationWaiters.remove(deferred)
         }

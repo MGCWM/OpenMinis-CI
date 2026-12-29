@@ -259,6 +259,7 @@ abstract class OAuthManager(
         callbackServer?.stop()
         callbackServer = OAuthCallbackServer(
             callbackPort,
+            expectedState = { currentState },
             // [T-oauth-callback-double-resume] Denied / failed: report now.
             onError = { err ->
                 Log.w(TAG, "OAuth callback error: ${err.error}")
@@ -432,7 +433,7 @@ abstract class OAuthManager(
         return stored.optString("access_token", "").isNotEmpty()
     }
 
-    fun logout() {
+    open fun logout() {
         getEncryptedPrefs().edit()
             .remove("oauth_tokens_$instanceId")
             .remove("oauth_${KEY_MANUAL_BEARER}_$instanceId")

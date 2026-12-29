@@ -241,6 +241,11 @@ object NetworkHub {
                 val r = TailscaleNode.configureEntry(routingConfig(s, tailscale = nodeUp))
                 port = r.port
                 httpPort = r.httpPort
+                if (httpPort == null) {
+                    val msg = "Local entry HTTP front is not listening: proxy / tailscale routes are blocked for HTTP clients until it recovers"
+                    failure = listOfNotNull(failure, msg).joinToString("; ")
+                    AppLogger.error(TAG, "[Net][Entry] $msg")
+                }
                 password = r.password
             } catch (e: Exception) {
                 val msg = "Local entry: " + (e.message ?: e.javaClass.simpleName)

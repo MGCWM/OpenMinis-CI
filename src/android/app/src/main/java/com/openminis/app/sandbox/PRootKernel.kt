@@ -890,14 +890,62 @@ object PRootKernel {
      * shared subdirs (memory/skills/shared) which don't depend on sessionId.
      */
     fun resolveSessionHostPath(sessionId: String, linuxPath: String, context: Context): File? {
-        if (!linuxPath.startsWith("/var/minis/")) return resolveHostPath(linuxPath)
-        val rest = linuxPath.removePrefix("/var/minis/")
+        // [audit2-C1] Fold `.`/`..` in guest space first: a raw
+        // `/var/minis/workspace/../../../shared_prefs/x` must not climb out
+        // of the session dir on the host side. A sessionId with separators
+        // is likewise refused rather than spliced into the host path.
+        if (sessionId.isEmpty() || sessionId.contains('/') || sessionId.contains('\\') ||
+            sessionId == "." || sessionId == ".."
+        ) return null
+        val normalized = normalizeGuestPath(linuxPath) ?: return resolveHostPath(linuxPath)
+        if (!normalized.startsWith("/var/minis/")) return resolveHostPath(normalized)
+        val rest = normalized.removePrefix("/var/minis/")
         val slash = rest.indexOf('/')
         val subdir = if (slash < 0) rest else rest.substring(0, slash)
-        if (subdir !in perSessionSubdirs) return resolveHostPath(linuxPath)
+        if (subdir !in perSessionSubdirs) return resolveHostPath(normalized)
         val sessionBase = File(context.filesDir, "minis-sessions/$sessionId/$subdir")
         val tail = if (slash < 0) "" else rest.substring(slash + 1)
-        return if (tail.isEmpty()) sessionBase else File(sessionBase, tail)
+        val candidate = if (tail.isEmpty()) sessionBase else File(sessionBase, tail)
+        return containedOrNull(candidate, listOf(sessionBase) + allowedHostRoots())
+    }
+
+    /** Absolute guest path with `.`/`..` folded (clamped at `/`); null when not absolute. */
+    internal fun normalizeGuestPath(linuxPath: String): String? {
+        if (!linuxPath.startsWith("/")) return null
+        val out = ArrayDeque<String>()
+        for (seg in linuxPath.split('/')) {
+            when (seg) {
+                "", "." -> {}
+                ".." -> out.removeLastOrNull()
+                else -> out.addLast(seg)
+            }
+        }
+        return "/" + out.joinToString("/")
+    }
+
+    /** Host roots a resolved guest path may legitimately land in. */
+    private fun allowedHostRoots(): List<File> = buildList {
+        bindMounts.values.forEach { add(File(it)) }
+        if (::rootfsManager.isInitialized) add(rootfsManager.rootfsDir)
+    }
+
+    /**
+     * [candidate] when its canonical form lies inside one of [roots], else
+     * null. Canonicalisation resolves symlinks in the existing parent chain
+     * (and the final component when it exists), so a guest-planted symlink
+     * to the app's private files is refused instead of followed.
+     */
+    internal fun containedOrNull(candidate: File, roots: List<File>): File? {
+        val canonical = runCatching { candidate.canonicalFile }.getOrNull() ?: return null
+        val inside = roots.any { root ->
+            val r = runCatching { root.canonicalFile }.getOrNull() ?: return@any false
+            canonical == r || canonical.path.startsWith(r.path + File.separator)
+        }
+        if (!inside) {
+            Log.w(TAG, "refusing guest path resolving outside sandbox: $candidate -> $canonical")
+            return null
+        }
+        return candidate
     }
 
     /**
@@ -905,38 +953,42 @@ object PRootKernel {
      * Returns null if no matching mount is found.
      */
     fun resolveHostPath(linuxPath: String): File? {
+        // [audit2-C1] Normalise before prefix matching so `..` segments
+        // cannot escape the matched mount/rootfs on the host side.
+        val normalized = normalizeGuestPath(linuxPath) ?: linuxPath
         // Check bind mounts (longest prefix match)
         val sorted = bindMounts.keys.sortedByDescending { it.length }
         for (mountPoint in sorted) {
-            if (linuxPath == mountPoint || linuxPath.startsWith("$mountPoint/")) {
+            if (normalized == mountPoint || normalized.startsWith("$mountPoint/")) {
                 val hostBase = bindMounts[mountPoint]!!
-                val relativePath = linuxPath.removePrefix(mountPoint).removePrefix("/")
-                return if (relativePath.isEmpty()) {
-                    File(hostBase)
-                } else {
-                    File(hostBase, relativePath)
-                }
+                val relativePath = normalized.removePrefix(mountPoint).removePrefix("/")
+                val candidate = if (relativePath.isEmpty()) File(hostBase) else File(hostBase, relativePath)
+                return containedOrNull(candidate, listOf(File(hostBase)) + allowedHostRoots())
             }
         }
 
         // [T-android-session-private-mounts] Per-session path with no session
         // context: the legacy "most recent session" answer (see
         // [legacySessionId]). Logged so the remaining callers stay findable.
-        if (isPerSessionPath(linuxPath)) {
+        if (isPerSessionPath(normalized)) {
             val sid = legacySessionId
             val filesDir = legacyFilesDir
-            if (sid != null && filesDir != null) {
+            if (sid != null && filesDir != null &&
+                !sid.contains('/') && !sid.contains('\\') && sid != "." && sid != ".."
+            ) {
                 legacyResolveCount++
-                val rest = linuxPath.removePrefix("/var/minis/")
-                Log.d(TAG, "legacy session resolve $linuxPath -> session $sid")
-                return File(filesDir, "minis-sessions/$sid/$rest")
+                val rest = normalized.removePrefix("/var/minis/")
+                Log.d(TAG, "legacy session resolve $normalized -> session $sid")
+                val sessionRoot = File(filesDir, "minis-sessions/$sid")
+                return containedOrNull(File(sessionRoot, rest), listOf(sessionRoot) + allowedHostRoots())
             }
         }
 
         // Fallback: resolve relative to rootfs
         if (!::rootfsManager.isInitialized) return null
-        val stripped = linuxPath.removePrefix("/")
-        return if (stripped.isEmpty()) rootfsManager.rootfsDir else File(rootfsManager.rootfsDir, stripped)
+        val stripped = normalized.removePrefix("/")
+        val candidate = if (stripped.isEmpty()) rootfsManager.rootfsDir else File(rootfsManager.rootfsDir, stripped)
+        return containedOrNull(candidate, allowedHostRoots())
     }
 
     /**

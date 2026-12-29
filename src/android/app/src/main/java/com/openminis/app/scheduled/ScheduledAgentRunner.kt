@@ -292,7 +292,17 @@ object ScheduledAgentRunner {
         ).xml
 
         val mode = task.targetMode
-        if (mode is ScheduledTargetMode.ChildOfCurrent) {
+        if (mode is ScheduledTargetMode.ChildOfCurrent &&
+            com.openminis.app.agent.jobs.AgentJobRegistry.jobForSession(sessionId)?.isActive == false
+        ) {
+            // Stopped after markRunning but before dispatch: the cancel hook
+            // fired while the child was not streaming yet, so submitting now
+            // would start a run nothing can stop.
+            AppLogger.info(TAG, "task ${task.id}: child job stopped before dispatch — not submitting")
+            HeadlessChatRunner.PromptResult(
+                status = "Rejected", responseText = "cancelled_before_dispatch", timedOut = false,
+            )
+        } else if (mode is ScheduledTargetMode.ChildOfCurrent) {
             val r = HeadlessChatRunner.prompt(
                 context = app,
                 sessionId = sessionId,
@@ -515,20 +525,25 @@ object ScheduledAgentRunner {
             prompt = task.prompt, then = com.openminis.app.agent.jobs.AgentJobThen.FollowUpParent(null),
         )
         registry.setTierUsed(job.id, resolution.tierUsed.wire)
-        withContext(Dispatchers.Main) {
+        val started = withContext(Dispatchers.Main) {
             val parentVm = HeadlessChatRunner.viewModelFor(app, parentSid)
             // [T-android-vm-store-dual-pool] The CHILD is tagged; `parentVm`
             // above is a normal session and deliberately keeps the default.
-            HeadlessChatRunner.viewModelFor(
+            val childVm = HeadlessChatRunner.viewModelFor(
                 app, child.id, com.openminis.app.ui.chat.ChatViewModelStore.PoolKind.CHILD,
-            ).also {
-                it.helperConfig = com.openminis.app.agent.jobs.HelperConfig(
-                    parentSessionId = parentSid, parentToolUseId = "", jobId = job.id,
-                    maxTurns = com.openminis.app.agent.jobs.HelperRunner.MAX_TURNS, title = title, tierUsed = resolution.tierUsed,
-                )
-                it.adoptBrowserTabPool(parentVm.browserTabPool)
-                registry.markRunning(job.id, child.id) { if (it.isStreaming.value) it.cancelStream() }
-            }
+            )
+            childVm.helperConfig = com.openminis.app.agent.jobs.HelperConfig(
+                parentSessionId = parentSid, parentToolUseId = "", jobId = job.id,
+                maxTurns = com.openminis.app.agent.jobs.HelperRunner.MAX_TURNS, title = title, tierUsed = resolution.tierUsed,
+            )
+            childVm.adoptBrowserTabPool(parentVm.browserTabPool)
+            registry.markRunning(job.id, child.id) { if (childVm.isStreaming.value) childVm.cancelStream() }
+        }
+        // Stopped while PENDING: returning the child id would let dispatch
+        // submit the prompt into a job no cancel hook can ever stop.
+        if (!started) {
+            AppLogger.info(TAG, "task ${task.id}: child job stopped before it started — not dispatching")
+            return null
         }
         AppLogger.info(TAG, "task ${task.id}: child ${child.id.take(8)} of ${parentSid.take(8)} job=${job.id.take(8)} tier=${resolution.tierUsed.wire}")
         return child.id

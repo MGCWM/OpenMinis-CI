@@ -1950,8 +1950,10 @@ class ChatViewModel(
      *   RATIO rather than a stale raw size.
      */
     /** Per model: a ratio mostly reflects the provider's tokenizer (see [ContextSizeMeter.ratioFor]). */
-    private val contextCalibrationRatios = mutableMapOf<String, Double>()
-    private var lastLearnedCalibration: Double? = null
+    // [audit-r2] Read by the pre-send measurement on Dispatchers.Default,
+    // written by calibration on the loop thread: concurrent map + volatile.
+    private val contextCalibrationRatios = java.util.concurrent.ConcurrentHashMap<String, Double>()
+    @Volatile private var lastLearnedCalibration: Double? = null
     /** The session the in-memory ratios were learned for (see [seedContextCalibration]). */
     private var calibrationSessionId: String? = null
     /**
@@ -1959,8 +1961,8 @@ class ChatViewModel(
      * messages were dropped to fit. Decided once, then reused, so the request
      * prefix stays stable across turns (see [trimWarmUpToFit]).
      */
-    private val warmUpDropByMarker = mutableMapOf<String, Int>()
-    private var contextFixedTokens = 0
+    private val warmUpDropByMarker = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    @Volatile private var contextFixedTokens = 0
     private var lastDispatchEstimate = 0
     /** Ratio and calibrated size used for the request in flight ([CtxMeter] actual scores it). */
     private var lastDispatchRatio = 1.0
@@ -1992,8 +1994,11 @@ class ChatViewModel(
     // signature shortcut — see the KDoc there. Invalidated implicitly: a new
     // last message / changed history size / changed fixed tokens produces a
     // different signature string.
-    private var cachedContextSig: String = ""
-    private var cachedContextMeasurement: ContextMeasurement? = null
+    // [audit-r2] Sig + measurement as ONE atomic pair: the pre-send check
+    // runs on Dispatchers.Default while other measurements run on Main/IO,
+    // and two plain vars could pair a fresh sig with the previous result.
+    private val cachedContext =
+        java.util.concurrent.atomic.AtomicReference<Pair<String, ContextMeasurement>?>(null)
 
     // [T-android-gc-storm-fix20] Bumped by every operation that changes what
     // effectiveAgentHistoryUncounted() returns WITHOUT touching the four
@@ -2002,9 +2007,14 @@ class ChatViewModel(
     // backfill swapping the tail-window history for the full one (identical
     // size + identical last entry = stale cache hit otherwise). Appended to
     // the signature so the next measurement is a guaranteed miss.
-    private var ctxCacheEpoch: Long = 0L
+    @Volatile private var ctxCacheEpoch: Long = 0L
 
-    private fun contextMeasurement(override: Double? = null): ContextMeasurement {
+    private fun contextMeasurement(
+        override: Double? = null,
+        // [audit-r2] Snapshot taken on Main by the deferred pre-send check;
+        // null = read the live list (callers already on Main / the loop).
+        historySnapshot: List<LLMMessage>? = null,
+    ): ContextMeasurement {
         // [T-android-gc-storm-fix19] Signature cache. The pre-send check runs
         // on the MAIN thread inside sendMessage, and every invocation
         // re-estimated the full history (513K-token session = a 2MB-char walk
@@ -2012,14 +2022,15 @@ class ChatViewModel(
         // consecutive measurements of the SAME session state (same size, same
         // last message id, same last content length, same fixed tokens) is
         // byte-identical, so the estimate is too. Cache hit → zero traversal.
-        val hist = agentHistory
+        val hist = historySnapshot ?: agentHistory
+        val fixedTokens = contextFixedTokens
         val sig = if (override != null) "" else buildString {
             append(hist.size).append('|')
             append(hist.lastOrNull()?.dbMessageId ?: "-")
             append('|')
             append(hist.lastOrNull()?.content?.length ?: 0)
             append('|')
-            append(contextFixedTokens).append('|')
+            append(fixedTokens).append('|')
             // [audit-leftover-2] Dimensions the estimate also depends on but
             // the old signature could not see: session, model + learned
             // calibration ratio, reasoning echo, compaction marker, frozen
@@ -2036,19 +2047,18 @@ class ChatViewModel(
             // the effective view without changing any dimension above.
             append(ctxCacheEpoch)
         }
-        if (override == null && sig == cachedContextSig) {
-            cachedContextMeasurement?.let { return it }
+        if (override == null) {
+            cachedContext.get()?.takeIf { it.first == sig }?.let { return it.second }
         }
-        val history = ContextSizeMeter.estimateTokens(effectiveAgentHistoryUncounted(), reasoningEchoed())
+        val history = ContextSizeMeter.estimateTokens(effectiveAgentHistoryUncounted(hist), reasoningEchoed())
         val model = currentModel?.id
         val ratio = override ?: contextCalibrationRatio(model)
         val source = if (override != null) "forced"
             else ContextSizeMeter.ratioSource(model, contextCalibrationRatios, lastLearnedCalibration)
-        val result = ContextMeasurement(history, contextFixedTokens, ratio, source,
-            ContextSizeMeter.calibrated(history + contextFixedTokens, ratio))
+        val result = ContextMeasurement(history, fixedTokens, ratio, source,
+            ContextSizeMeter.calibrated(history + fixedTokens, ratio))
         if (override == null) {
-            cachedContextSig = sig
-            cachedContextMeasurement = result
+            cachedContext.set(sig to result)
         }
         return result
     }
@@ -2101,24 +2111,29 @@ class ChatViewModel(
         currentProvider?.echoesReasoningContent(_thinkingLevel.value) == true
 
     /** Frozen trim for [trimStateSid]; re-applied to every request until the next re-plan. */
-    private var trimState: ContextTrimPlanner.State? = null
-    private var trimStateSid: String? = null
+    // [audit-r2] [replanTrim] now also runs on Dispatchers.Default (deferred
+    // pre-send check) while the loop replans/applies on IO: compound trim
+    // state is guarded by [trimStateLock]; single-field reads outside it
+    // (the measurement signature) rely on @Volatile visibility.
+    private val trimStateLock = Any()
+    @Volatile private var trimState: ContextTrimPlanner.State? = null
+    @Volatile private var trimStateSid: String? = null
 
     /**
      * [T-ctx-trim-escalate] The last [replanTrim] call made a plan without
      * collapse that recovered too little; see [ContextTrimPlanner.shouldEscalate].
      * False after any call that did not.
      */
-    private var lastTrimPlanEscalates = false
+    @Volatile private var lastTrimPlanEscalates = false
 
     /** [T-ctx-trim-plan-window] The window the plan in [trimState] was sized for. */
-    private var trimStateWindow: Int? = null
+    @Volatile private var trimStateWindow: Int? = null
 
     /** [T-ctx-trim-plan-marker] Id of the compaction marker the plan was made on top of (null = none). */
-    private var trimStateMarkerId: String? = null
+    @Volatile private var trimStateMarkerId: String? = null
 
     /** Set after a compaction: the next check re-plans even below the trigger. */
-    private var trimReplanPending = false
+    @Volatile private var trimReplanPending = false
 
     /**
      * Session in which collapse has been allowed once (after a compaction,
@@ -2128,7 +2143,7 @@ class ChatViewModel(
      * expanded them back, 72K -> 92K, re-crossing the trigger sooner and
      * flipping the request shape (cache misses).
      */
-    private var trimCollapseUnlockedSid: String? = null
+    @Volatile private var trimCollapseUnlockedSid: String? = null
 
     /** Ceiling of the ratio applied to the fixed (text-only) share; see [currentWatermarks]. */
     private val FIXED_RATIO_MAX = 1.5
@@ -2176,16 +2191,17 @@ class ChatViewModel(
     }
 
     /** The frozen trim applied to a compacted history (measurement and requests share it). */
-    private fun applyFrozenTrim(compacted: List<LLMMessage>): List<LLMMessage> {
+    private fun applyFrozenTrim(compacted: List<LLMMessage>): List<LLMMessage> =
+        synchronized(trimStateLock) {
         val state = trimState?.takeIf { trimStateSid == activeSessionId } ?: return compacted
-        return ContextTrimPlanner.apply(compacted, state, trimOffloader) ?: run {
+        ContextTrimPlanner.apply(compacted, state, trimOffloader) ?: run {
             // A cut-off key is gone (history rebuilt by retry / rerun / revert): plan again.
             AppLogger.info(TAG, "[ctx-trim] frozen plan no longer matches the history — dropped, will re-plan")
             trimState = null
             trimReplanPending = true
             compacted
         }
-    }
+        }
 
     /**
      * Re-plans the trim when the frozen one no longer keeps the request under
@@ -2194,7 +2210,12 @@ class ChatViewModel(
      * only once a model summary had its chance or none is available.
      * Returns the plan's result, or null when nothing was re-planned.
      */
-    private fun replanTrim(site: String, allowCollapse: Boolean): ContextTrimPlanner.Result? {
+    private fun replanTrim(
+        site: String,
+        allowCollapse: Boolean,
+        // [audit-r2] Main-thread snapshot for the deferred pre-send check.
+        historySnapshot: List<LLMMessage>? = null,
+    ): ContextTrimPlanner.Result? = synchronized(trimStateLock) {
         lastTrimPlanEscalates = false
         val wm = currentWatermarks() ?: return null
         // [T-ctx-trim-plan-window] A plan (and its collapse unlock) made for
@@ -2219,7 +2240,7 @@ class ChatViewModel(
             trimState = null
             trimReplanPending = true
         }
-        val compacted = RequestContextBuilder.compacted(agentHistory, currentCompaction(), COMPACT_KEEP_RECENT_USER_TURNS)
+        val compacted = RequestContextBuilder.compacted(historySnapshot ?: agentHistory, currentCompaction(), COMPACT_KEEP_RECENT_USER_TURNS)
         val measure = trimMeasure()
         val applied = applyFrozenTrim(compacted)
         val size = measure(applied)
@@ -3283,8 +3304,13 @@ class ChatViewModel(
                         budgetMinutes = budgetMinutes,
                     )
                 }
-                registry.markRunning(job.id, childId) {
-                    viewModelScope.launch(Dispatchers.Main) { childVm.cancelStream() }
+                if (!registry.markRunning(job.id, childId) {
+                        viewModelScope.launch(Dispatchers.Main) { childVm.cancelStream() }
+                    }) {
+                    // Stopped while PENDING: submitting now would start a
+                    // run no cancel hook can ever stop.
+                    AppLogger.info(TAG, "[subagent_task] resume not started for ${childId.take(8)}: job already closed")
+                    return@launch
                 }
                 // [T-subagent-termination] A resume restarts the record too.
                 childVm.helperClosingAttempted = false
@@ -3383,6 +3409,15 @@ class ChatViewModel(
                 if (outcome is SubmitOutcome.Rejected) {
                     AppLogger.warning(TAG, "[subagent_task] resume not started for ${childId.take(8)}: ${outcome.reason}")
                     registry.finish(job.id, com.openminis.app.agent.jobs.AgentJobState.FAILED, null)
+                    return@launch
+                }
+                if (registry.job(job.id)?.isActive != true) {
+                    // A Stop landed during the setup above, before the child
+                    // was streaming: its cancel hook already fired as a
+                    // no-op, so stop the run just submitted here instead of
+                    // watching a job that is already closed.
+                    AppLogger.info(TAG, "[subagent_task] resume stopped during setup for ${childId.take(8)} — cancelling the submitted run")
+                    withContext(Dispatchers.Main) { childVm.cancelStream() }
                     return@launch
                 }
                 AppLogger.info(TAG, "[subagent_task] resumed child=${childId.take(8)} job=${job.id.take(8)}")
@@ -4676,12 +4711,15 @@ class ChatViewModel(
             // affordance opening a detail sheet (mirrors iOS CompactSummarySheet).
             toolArgs = payload.orEmpty(),
         )
-        _messages.value = _messages.value + ChatMessage(
+        // [audit-r2] update{} CAS: the pre-send EXHAUSTED branch reaches
+        // here from Dispatchers.Default, where a read-modify-write of
+        // _messages could drop a message Main appended in between.
+        _messages.update { it + ChatMessage(
             id = "sysinfo_${System.currentTimeMillis()}",
             role = "system",
             content = "",
             toolBlocks = listOf(block),
-        )
+        ) }
         return blockId
     }
 
@@ -4958,14 +4996,20 @@ class ChatViewModel(
                 "maxTotal=${timeoutMs / 1000}s, callBudget=$MAX_COMPACT_LLM_CALLS",
         )
         compactJob = viewModelScope.launch(Dispatchers.IO) {
-            // [T-android-compact-queued-drain] Only a SUCCESSFUL compact kicks
-            // the queued-prompt drain below; failure/cancel/empty-summary paths
-            // keep today's behavior (queued bubbles stay pending + cancellable).
+            // [T-android-compact-queued-drain] Every exit kicks the queued-
+            // prompt drain from the `finally` below (success: any queue;
+            // failure/cancel/early return: programmatic prompts only, see
+            // CompactionQueuePolicy). It used to sit after the try/catch, so
+            // the empty-summary and anchor-failure `return@launch`s and the
+            // cancel rethrow skipped it and queued prompts stayed queued.
             var compactSucceeded = false
             // [T-android-compact-failed-marker-rollback] Undo state for a
             // compaction that persists its marker and then fails.
             var rollbackMarkerId: String? = null
             var previousMarker: CompactMarkerEntity? = null
+            // UI rows as they were before this attempt grayed the range and
+            // swapped the divider; null until that rebuild is about to run.
+            var rollbackMessages: List<ChatMessage>? = null
             val priorMarkerBeforeCompact: CompactMarkerEntity? = _cachedLatestMarker
             // Distinguishes "we gave up on time" from other failures so the
             // user-facing message can say so and invite a retry.
@@ -5145,25 +5189,33 @@ class ChatViewModel(
                 // pressing Compact again reported the range as already
                 // compacted. Recording the previous marker lets the catch
                 // below restore the exact prior state.
-                val markerPersisted = runCatching {
+                // Record the undo state BEFORE the insert, and let a
+                // CancellationException propagate as itself: the old
+                // runCatching swallowed a cancel landing mid-insert, the
+                // attempt was re-labelled a generic failure, and because
+                // rollbackMarkerId was only assigned after the insert, a
+                // marker whose write had in fact committed stayed in the DB
+                // with nothing recorded to roll it back.
+                rollbackMarkerId = marker.id
+                previousMarker = priorMarkerBeforeCompact
+                try {
                     chatRepository.dao.insertCompactMarker(marker)
-                }.onFailure {
-                    Log.w(TAG, "Failed to persist compact marker: ${it.message}")
-                }.isSuccess
-                if (!markerPersisted) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to persist compact marker: ${e.message}")
                     // [audit-leftover-1] Applying the summary in memory while
                     // the marker never landed made this session compacted
                     // until reload silently un-compacted it. Fail the whole
                     // attempt instead (generic catch: notice + retry offer).
                     throw IllegalStateException("could not persist compact marker")
                 }
-                rollbackMarkerId = marker.id
-                previousMarker = priorMarkerBeforeCompact
                 _compactSummary.value = summary
                 // Keep the marker in memory so effectiveAgentHistory() can
                 // resolve the boundary on the very next outgoing turn.
                 // Mirrors iOS `cachedLatestMarker = marker`.
                 _cachedLatestMarker = marker
+                rollbackMessages = _messages.value
                 withContext(Dispatchers.Main) {
                     // Gray out everything in the compacted range; the kept
                     // tail (last N user turns + tool/assistant follow-ups)
@@ -5266,7 +5318,7 @@ class ChatViewModel(
             } catch (e: TimeoutCancellationException) {
                 // [T-android-compact-failed-marker-rollback] A timeout is a
                 // failure like any other — the marker must not survive it.
-                rollbackFailedCompactMarker(rollbackMarkerId, previousMarker)
+                rollbackFailedCompactMarker(rollbackMarkerId, previousMarker, rollbackMessages)
                 // [T-android-compact-runaway] MUST precede the CancellationException
                 // arm — TimeoutCancellationException extends it, so the generic
                 // re-throw would otherwise swallow our own timeout and surface it
@@ -5289,7 +5341,7 @@ class ChatViewModel(
                     ), retryAnchorDbMessageId)
                 }
             } catch (e: CompactIdleTimeoutException) {
-                rollbackFailedCompactMarker(rollbackMarkerId, previousMarker)
+                rollbackFailedCompactMarker(rollbackMarkerId, previousMarker, rollbackMessages)
                 // [T-compact-idle-timeout] The stream stopped sending data. This
                 // is the "really stuck" case the idle timer exists to catch, and
                 // unlike the ceiling above it says something actionable: the
@@ -5312,7 +5364,7 @@ class ChatViewModel(
                 // rollback the user is told "cancelled" while the compaction
                 // silently applied. Undo like every other failure exit.
                 withContext(NonCancellable) {
-                    rollbackFailedCompactMarker(rollbackMarkerId, previousMarker)
+                    rollbackFailedCompactMarker(rollbackMarkerId, previousMarker, rollbackMessages)
                 }
                 // User-initiated (cancelCompact) or scope teardown. Tell the
                 // user only if they are still around to read it; the `finally`
@@ -5327,7 +5379,7 @@ class ChatViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Compact failed", e)
-                rollbackFailedCompactMarker(rollbackMarkerId, previousMarker)
+                rollbackFailedCompactMarker(rollbackMarkerId, previousMarker, rollbackMessages)
                 withContext(Dispatchers.Main) {
                     _compactRetryOffer.value = CompactRetryOffer(appendSystemInfo(
                         text = "Compaction failed: ${e.message ?: e.javaClass.simpleName}",
@@ -5366,30 +5418,38 @@ class ChatViewModel(
                 // caller. In `finally` so a thrown/cancelled compaction can
                 // never strand the agent loop waiting on a callback.
                 onFinished?.invoke(compactSucceeded)
-            }
-            // [T-android-compact-queued-drain] A successful compact must let
-            // any queued prompts proceed — previously nothing re-triggered the
-            // drain after compact (loop-end / cancel / tool-boundary are the
-            // only drain triggers), so a prompt sitting in the queue when a
-            // compact ran stayed in the dashed "queued" state forever. Reuse
-            // resumeQueueAfterCancel: it re-checks queue-non-empty + not-
-            // streaming + not-compacting after its grace delay (so an ✕ tap at
-            // the compact-finish instant is a clean no-op), refreshes OAuth,
-            // and drains through the normal stream-slot machinery — no new
-            // reentrancy path. Runs after `finally` so isCompacting is already
-            // false. Mirrors the iOS fix for the same report.
-            if (compactSucceeded && _promptQueue.value.isNotEmpty()) {
-                AppLogger.info(TAG, "[Compact] success with ${_promptQueue.value.size} queued prompt(s) — kicking drain")
-                resumeQueueAfterCancel()
-            } else if (!compactSucceeded && CompactionQueuePolicy.drainsAfterFailedCompaction(_promptQueue.value)) {
-                // [FIX-261127-SUBAGENT-QUEUE-ANDROID] Programmatic prompts queued
-                // while an idle compaction ran (sub agent results, scheduled
-                // fires) used to be refused and retried by their sender once it
-                // ended, success or not. They are queued now, so a failed
-                // compaction must still let them go, as that retry did. A queue
-                // holding the user's own message keeps its old rule: it waits.
-                AppLogger.info(TAG, "[Compact] failed with ${_promptQueue.value.size} programmatic prompt(s) queued — kicking drain")
-                resumeQueueAfterCancel(auto = true, reason = "compaction-failed")
+                // [T-android-compact-queued-drain] Let any queued prompts
+                // proceed — previously nothing re-triggered the drain after
+                // compact (loop-end / cancel / tool-boundary are the only
+                // drain triggers), so a prompt sitting in the queue when a
+                // compact ran stayed in the dashed "queued" state forever.
+                // In `finally`, not after the try/catch: the empty-summary
+                // and anchor-failure `return@launch`s and the cancel rethrow
+                // never reached a tail kick, so programmatic prompts queued
+                // during those attempts stayed queued with nothing to drain
+                // them. This is the single kick for every exit (success,
+                // failure, early return, cancel), so no exit drains twice.
+                // Reuse resumeQueueAfterCancel: it launches on viewModelScope
+                // (so a cancelled compact job cannot take it down with it),
+                // re-checks queue-non-empty + not-streaming + not-compacting
+                // after its grace delay (so an ✕ tap at the compact-finish
+                // instant is a clean no-op), refreshes OAuth, and drains
+                // through the normal stream-slot machinery — no new
+                // reentrancy path. isCompacting is already false above.
+                // Mirrors the iOS fix for the same report.
+                if (compactSucceeded && _promptQueue.value.isNotEmpty()) {
+                    AppLogger.info(TAG, "[Compact] success with ${_promptQueue.value.size} queued prompt(s) — kicking drain")
+                    resumeQueueAfterCancel()
+                } else if (!compactSucceeded && CompactionQueuePolicy.drainsAfterFailedCompaction(_promptQueue.value)) {
+                    // [FIX-261127-SUBAGENT-QUEUE-ANDROID] Programmatic prompts queued
+                    // while an idle compaction ran (sub agent results, scheduled
+                    // fires) used to be refused and retried by their sender once it
+                    // ended, success or not. They are queued now, so a failed
+                    // compaction must still let them go, as that retry did. A queue
+                    // holding the user's own message keeps its old rule: it waits.
+                    AppLogger.info(TAG, "[Compact] failed with ${_promptQueue.value.size} programmatic prompt(s) queued — kicking drain")
+                    resumeQueueAfterCancel(auto = true, reason = "compaction-failed")
+                }
             }
         }
     }
@@ -5414,21 +5474,48 @@ class ChatViewModel(
     private suspend fun rollbackFailedCompactMarker(
         markerId: String?,
         previousMarker: CompactMarkerEntity?,
+        messagesBefore: List<ChatMessage>? = null,
     ) {
         if (markerId == null) return
-        val removed = runCatching { chatRepository.dao.deleteCompactMarker(markerId) }
-            .onFailure { Log.w(TAG, "[Compact] rollback: delete failed: ${it.message}") }
-            .getOrNull() ?: 0
-        _cachedLatestMarker = previousMarker
-        _compactSummary.value = previousMarker?.summary
-        // [T-android-gc-storm-fix20] The effective view changed (summary in /
-        // full history out, or vice versa); the signature cannot see it.
-        ctxCacheEpoch++
-        AppLogger.info(
-            TAG,
-            "[Compact] rolled back failed marker ${markerId.take(8)} (rows=$removed) — " +
-                "restored previous=${previousMarker?.id?.take(8) ?: "none"}",
-        )
+        // NonCancellable here, not at each call site: the cancel arm wrapped
+        // its rollback, the timeout/idle/generic arms did not, so a cancel
+        // racing those arms killed the suspending delete before it ran and
+        // the marker survived a rollback that reported success. One wrap
+        // makes every failure exit roll back the same way.
+        withContext(NonCancellable) {
+            val removed = runCatching { chatRepository.dao.deleteCompactMarker(markerId) }
+                .onFailure { Log.w(TAG, "[Compact] rollback: delete failed: ${it.message}") }
+                .getOrNull() ?: 0
+            _cachedLatestMarker = previousMarker
+            _compactSummary.value = previousMarker?.summary
+            // Undo the UI half too: the rebuild grayed the range and swapped
+            // the divider before compactSucceeded was set, and deleting only
+            // the DB marker left the screen claiming a compaction the user
+            // was told had failed (until reload quietly un-grayed it).
+            // Restore the snapshot rows, but keep rows appended meanwhile (a
+            // prompt queued during the rebuild keeps its bubble) and respect
+            // rows removed meanwhile (a withdrawn queued bubble stays gone);
+            // the prior divider is the one removed row that comes back, the
+            // new one is dropped.
+            if (messagesBefore != null) {
+                fun ChatMessage.isCompactDivider() =
+                    role == "system" && toolBlocks.firstOrNull()?.toolName == "compact"
+                val current = _messages.value
+                val currentIds = current.map { it.id }.toSet()
+                val beforeIds = messagesBefore.map { it.id }.toSet()
+                _messages.value =
+                    messagesBefore.filter { it.id in currentIds || it.isCompactDivider() } +
+                        current.filter { it.id !in beforeIds && !it.isCompactDivider() }
+            }
+            // [T-android-gc-storm-fix20] The effective view changed (summary in /
+            // full history out, or vice versa); the signature cannot see it.
+            ctxCacheEpoch++
+            AppLogger.info(
+                TAG,
+                "[Compact] rolled back failed marker ${markerId.take(8)} (rows=$removed) — " +
+                    "restored previous=${previousMarker?.id?.take(8) ?: "none"}",
+            )
+        }
     }
 
     /**
@@ -5962,8 +6049,10 @@ class ChatViewModel(
         Log.i(TAG, "[PersonaReminder] appended at ~$contextTokens ctx tokens (agentHistory.size=${agentHistory.size})")
     }
 
-    private fun effectiveAgentHistoryUncounted(): List<LLMMessage> =
-        applyFrozenTrim(RequestContextBuilder.compacted(agentHistory, currentCompaction(), COMPACT_KEEP_RECENT_USER_TURNS))
+    private fun effectiveAgentHistoryUncounted(
+        history: List<LLMMessage> = agentHistory,
+    ): List<LLMMessage> =
+        applyFrozenTrim(RequestContextBuilder.compacted(history, currentCompaction(), COMPACT_KEEP_RECENT_USER_TURNS))
 
     /**
      * [T-android-compact-orphan-toolcall] Last line of defence before a history
@@ -6305,15 +6394,20 @@ class ChatViewModel(
      * `exhausted` boundaries and still allow the send. That gives the user
      * a signal to invoke `/compact` explicitly without blocking their turn.
      */
-    private fun checkContextBeforeSend(): PreSendContextAction {
+    private fun checkContextBeforeSend(
+        // [audit-r2] Non-null only from the deferred (Dispatchers.Default)
+        // pre-send gate: a Main-thread snapshot, so the full-history walk
+        // never iterates the live list Main is mutating (CME / torn read).
+        historySnapshot: List<LLMMessage>? = null,
+    ): PreSendContextAction {
         // [T-ctx-measure-outbound] Judge the request about to go out, not the
         // provider's count for the previous one — which after a /compact or a
         // revert described a context that no longer exists.
         ensureContextFixedTokens()
         // [T-ctx-trim-ladder] A trimmed history that fits needs neither a
         // compaction nor the user's confirmation.
-        replanTrim("pre-send", allowCollapse = currentContextPolicy()?.first?.exhaustedOnly == true)
-        val m = contextMeasurement()
+        replanTrim("pre-send", allowCollapse = currentContextPolicy()?.first?.exhaustedOnly == true, historySnapshot = historySnapshot)
+        val m = contextMeasurement(historySnapshot = historySnapshot)
         val tokens = m.measured
         if (tokens <= 0) return PreSendContextAction.PROCEED
         // [T-context-window-live-read] Live window (entry re-resolved + group
@@ -8905,7 +8999,16 @@ class ChatViewModel(
         toolLoopDetector.reset()
         _canResume.value = false
         _attachments.value = emptyList()
-        _promptQueue.value = emptyList()
+        // Queue and queued bubbles together under the queue lock: a prompt
+        // enqueued concurrently either lands before this (and is cleared
+        // with its bubble, not left dashed with nothing queued) or after
+        // (a new prompt in the cleared chat). A batch already claimed for
+        // sending is off the queue; clearChat cancelled the stream above,
+        // and its requeue-on-cancel drops prompts whose bubble is gone.
+        synchronized(promptQueueLock) {
+            _promptQueue.value = emptyList()
+            _messages.update { m -> m.filterNot { it.isQueued } }
+        }
         _hasInjectedShareContent.value = false
         // T261: tool-detail sheet is per-session UI state — clear it so a
         // newly cleared chat doesn't briefly flash a stale tool's sheet
@@ -9131,10 +9234,15 @@ class ChatViewModel(
         // rejected by the entry guard (same rationale as retryFromMessage T145).
         AppLogger.info(TAG_STREAM, "rerunFromToolBlock _isStreaming=true (sync, sid=$activeSessionId)")
         _isStreaming.value = true
+        // [audit-r2] Same generation claim as send (fix53): a Stop during
+        // setup bumps it, a successor send/retry bumps it again, so this
+        // setup can tell it no longer owns the turn before it truncates
+        // DB/UI/history or launches a streamJob over the successor's.
+        sendIngestStopped.set(false)
+        val mySendGeneration = sendGeneration.incrementAndGet()
 
         viewModelScope.launch {
             var streamLaunched = false
-            var userMessagePersisted = false
             try {
                 val sid = realSessionId.takeIf { it.isNotEmpty() } ?: sessionId
 
@@ -9156,6 +9264,12 @@ class ChatViewModel(
                             break@outer
                         }
                     }
+                }
+                // [audit-r2] Stopped/superseded while loading: bail before
+                // the destructive cut below touches the successor's rows.
+                if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                    AppLogger.info(TAG_STREAM, "rerunFromToolBlock stopped during setup - aborting before cut")
+                    return@launch
                 }
                 val row = cutRow
                 if (row == null || cutPartIdx < 0) {
@@ -9196,6 +9310,10 @@ class ChatViewModel(
                 // T149 parity: revoke memory writes in the dropped range.
                 revokeMemoryWritesInDeletedMessages(deletedMessages)
 
+                if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                    AppLogger.info(TAG_STREAM, "rerunFromToolBlock stopped during setup - aborting before UI trim")
+                    return@launch
+                }
                 // Trim the UI in-memory (same approach as retryFromMessage's
                 // `_messages.value = retainedHead`, which doesn't reload from
                 // DB and so doesn't disturb compact-marker graying): keep the
@@ -9238,18 +9356,38 @@ class ChatViewModel(
                     _streamingById.value = _streamingById.value.filterKeys { it in keptIds }
                 }
 
-                // Rebuild agentHistory from the trimmed DB state.
+                // Rebuild agentHistory from the trimmed DB state. Load
+                // first, re-check ownership, only then clear: a superseded
+                // setup must not wipe the successor's history.
+                val rebuilt = chatRepository.loadMessages(sid)
+                if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                    AppLogger.info(TAG_STREAM, "rerunFromToolBlock stopped during setup - aborting before history rebuild")
+                    return@launch
+                }
                 agentHistory.clear()
                 toolLoopDetector.reset()
-                for (entity in chatRepository.loadMessages(sid)) {
+                for (entity in rebuilt) {
                     // [T-android-error-persist-current-turn] Carriers never reach the model.
                     if (ChatRepository.isEmptyAssistantCarrier(entity.role, entity.partsJson)) continue
                     agentHistory.add(entity.toLLMMessage())
                 }
 
-                streamLaunched = runRerunStreamTail(initialProvider, "rerunFromToolBlock")
+                streamLaunched = runRerunStreamTail(initialProvider, "rerunFromToolBlock", mySendGeneration)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // [audit-r2] Setup catch, as on the send path: without it a
+                // throw escaped viewModelScope and the user saw neither an
+                // error nor (via finally) a settled streaming flag reason.
+                AppLogger.error(TAG_STREAM, "rerunFromToolBlock setup failed: ${e.javaClass.simpleName}: ${e.message}")
+                Log.e(TAG, "rerunFromToolBlock setup failed", e)
+                if (sendGeneration.get() == mySendGeneration) {
+                    setInlineError(e.message ?: "Failed to re-run")
+                }
             } finally {
-                if (!streamLaunched) {
+                // [audit-r2] Only the generation that still owns the turn
+                // may clear the claim; a successor's _isStreaming stands.
+                if (!streamLaunched && sendGeneration.get() == mySendGeneration) {
                     AppLogger.info(TAG_STREAM, "rerunFromToolBlock _isStreaming=false (setup aborted)")
                     _isStreaming.value = false
                 }
@@ -9342,6 +9480,9 @@ class ChatViewModel(
         // then flip the UI to "stopped" while the second job was still running.
         AppLogger.info(TAG_STREAM, "retry _isStreaming=true (sync, sid=$activeSessionId)")
         _isStreaming.value = true
+        // [audit-r2] Generation claim — see rerunFromToolBlock.
+        sendIngestStopped.set(false)
+        val mySendGeneration = sendGeneration.incrementAndGet()
 
         viewModelScope.launch {
             // If setup throws before the inner streamJob is launched, the
@@ -9355,25 +9496,45 @@ class ChatViewModel(
             // cut everything after it. Found by id, not by counting visible
             // user rows - see BubbleRowLocator for the skews counting hit.
             val located = BubbleRowLocator.locateUserRow(messages, index, chatRepository.loadMessages(sid))
+            // [audit-r2] Stopped/superseded during the load: do not cut
+            // rows or rebuild history under the successor's turn.
+            if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                AppLogger.info(TAG_STREAM, "retry stopped during setup - aborting before cut")
+                return@launch
+            }
             logBubbleAnchor("retry", messageId, located)
             val cutoffSortOrder = BubbleRowLocator.cutoffFor(located, keepBubble = true)
             if (cutoffSortOrder >= 0) {
                 chatRepository.deleteMessagesAfter(sid, cutoffSortOrder)
             }
 
-            // Rebuild agentHistory from remaining DB messages
+            // Rebuild agentHistory from remaining DB messages (load and
+            // re-check ownership before clearing — see rerunFromToolBlock).
+            val remaining = chatRepository.loadMessages(sid)
+            if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                AppLogger.info(TAG_STREAM, "retry stopped during setup - aborting before history rebuild")
+                return@launch
+            }
             agentHistory.clear()
             toolLoopDetector.reset()
-            val remaining = chatRepository.loadMessages(sid)
             for (entity in remaining) {
                 // [T-android-error-persist-current-turn] Carriers never reach the model.
                 if (ChatRepository.isEmptyAssistantCarrier(entity.role, entity.partsJson)) continue
                 agentHistory.add(entity.toLLMMessage())
             }
 
-            streamLaunched = runRerunStreamTail(provider, "retryFromMessage")
+            streamLaunched = runRerunStreamTail(provider, "retryFromMessage", mySendGeneration)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // [audit-r2] Setup catch — see rerunFromToolBlock.
+                AppLogger.error(TAG_STREAM, "retry setup failed: ${e.javaClass.simpleName}: ${e.message}")
+                Log.e(TAG, "retry setup failed", e)
+                if (sendGeneration.get() == mySendGeneration) {
+                    setInlineError(e.message ?: "Failed to retry")
+                }
             } finally {
-                if (!streamLaunched) {
+                if (!streamLaunched && sendGeneration.get() == mySendGeneration) {
                     AppLogger.info(TAG_STREAM, "retry _isStreaming=false (setup aborted)")
                     _isStreaming.value = false
                 }
@@ -9536,7 +9697,15 @@ class ChatViewModel(
     private suspend fun runRerunStreamTail(
         initialProvider: LLMProvider,
         label: String,
+        // [audit-r2] The caller's generation claim (fix53 parity with send).
+        mySendGeneration: Int,
     ): Boolean {
+        // [audit-r2] Stopped/superseded before the tail: don't refresh
+        // OAuth over the successor's provider, don't launch over its job.
+        if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+            AppLogger.info(TAG_STREAM, "$label stopped during setup - not launching streamJob")
+            return false
+        }
         var provider = initialProvider
         // Refresh OAuth token if needed
         if ((provider as? com.openminis.app.provider.anthropic.AnthropicProvider)?.isOAuth == true) {
@@ -9582,6 +9751,11 @@ class ChatViewModel(
             else "$prefix\n\n${baseSystemPrompt ?: ""}"
         } else baseSystemPrompt
 
+        // [audit-r2] Stop may have landed during OAuth/prompt setup.
+        if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+            AppLogger.info(TAG_STREAM, "$label stopped during setup - not launching streamJob")
+            return false
+        }
         // _isStreaming was already set synchronously by the caller.
         val launchedProvider = provider
         // [T-new-limits] A sub agent child never takes a session slot (see
@@ -9894,6 +10068,57 @@ class ChatViewModel(
     }
 
     /**
+     * Guards compound queue+bubble steps. Each StateFlow `update` is atomic
+     * on its own, but a queue entry and its dashed bubble live in two flows:
+     * without one lock a drain could claim a prompt whose bubble had not been
+     * appended yet (sent, then a dashed bubble appears and never flips), and
+     * a withdraw could delete the bubble of a prompt already claimed for
+     * sending. Never held across a suspension point.
+     */
+    private val promptQueueLock = Any()
+
+    /**
+     * Atomically take [batch] off the queue, returning the prompts that were
+     * still on it. Inject/drain snapshot a batch, then suspend (session,
+     * attachment ingest) before persisting; a withdraw / supersede / clear
+     * landing in that window used to remove only the queue entry while the
+     * snapshot was sent anyway — the withdrawn message resurrected. Claiming
+     * immediately before the persist makes the queue the arbiter: whatever
+     * is no longer queued does not go out, and whatever is claimed can no
+     * longer be withdrawn (see [withdrawQueuedMessage]).
+     */
+    private fun claimQueuedBatch(batch: List<QueuedPrompt>): List<QueuedPrompt> {
+        val ids = batch.map { it.id }.toSet()
+        var claimedIds: Set<String> = emptySet()
+        synchronized(promptQueueLock) {
+            _promptQueue.update { q ->
+                claimedIds = q.filter { it.id in ids }.map { it.id }.toSet()
+                q.filterNot { it.id in ids }
+            }
+        }
+        return batch.filter { it.id in claimedIds }
+    }
+
+    /**
+     * Put a claimed batch back at the head of the queue: the persist after
+     * the claim failed or was cancelled (a Stop mid-persist must not lose
+     * the message — [T-queue-dequeue-after-persist]), or part of the batch
+     * had been withdrawn and the survivors go round again without it.
+     * Prompts whose bubble is gone (chat cleared / queue dropped while
+     * claimed) are not resurrected.
+     */
+    private fun requeueClaimedBatch(batch: List<QueuedPrompt>) {
+        if (batch.isEmpty()) return
+        synchronized(promptQueueLock) {
+            val bubbleIds = _messages.value.mapNotNull { it.queuedPromptId }.toSet()
+            val back = batch.filter { it.id in bubbleIds }
+            if (back.isNotEmpty()) {
+                _promptQueue.update { q -> back.filter { b -> q.none { it.id == b.id } } + q }
+            }
+        }
+    }
+
+    /**
      * Enqueue a prompt to be injected into the currently running agent loop.
      * The message appears immediately in the chat with isQueued=true; when the
      * current agent loop finishes, drainQueuedPrompts() consumes the queue.
@@ -9946,18 +10171,6 @@ class ChatViewModel(
                 com.openminis.app.scheduled.ScheduledTaskMarker.parse(trimmed)?.taskId
             } else null,
         )
-        // [T-scheduled-preemptive-insert] A newer undelivered fire of the same
-        // task replaces the older one (queue entry and its dashed bubble).
-        prompt.scheduledTaskId?.let { taskId ->
-            val superseded = QueuedPromptBatching.supersededBy(_promptQueue.value, taskId).toSet()
-            if (superseded.isNotEmpty()) {
-                _promptQueue.update { q -> q.filterNot { it.id in superseded } }
-                _messages.update { m -> m.filterNot { it.queuedPromptId in superseded } }
-                Log.i(TAG, "Scheduled task $taskId fired again before delivery — replaced ${superseded.size} older queued fire(s)")
-            }
-        }
-        _promptQueue.update { it + prompt }
-
         val attachmentNames = pendingAttachments.map { it.fileName }
         val imageUris = pendingAttachments.filter { it.isImage }.map { it.uri }
         val attachmentUris = pendingAttachments.filterNot { it.isImage }.map { it.uri }
@@ -9971,15 +10184,47 @@ class ChatViewModel(
             isQueued = true,
             queuedPromptId = prompt.id,
         )
-        _messages.update { it + chatMsg }
+        // Supersede + append + bubble as one locked step. Computed from a
+        // snapshot and applied in separate updates, two fires racing could
+        // both survive (each superseding nothing), and a claim landing
+        // between the queue append and the bubble append sent the prompt
+        // before its bubble existed, leaving a dashed bubble queued forever.
+        synchronized(promptQueueLock) {
+            var superseded: Set<String> = emptySet()
+            _promptQueue.update { q ->
+                // [T-scheduled-preemptive-insert] A newer undelivered fire of
+                // the same task replaces the older one.
+                superseded = prompt.scheduledTaskId
+                    ?.let { QueuedPromptBatching.supersededBy(q, it).toSet() }
+                    ?: emptySet()
+                q.filterNot { it.id in superseded } + prompt
+            }
+            if (superseded.isNotEmpty()) {
+                _messages.update { m -> m.filterNot { it.queuedPromptId in superseded } }
+                Log.i(TAG, "Scheduled task ${prompt.scheduledTaskId} fired again before delivery — replaced ${superseded.size} older queued fire(s)")
+            }
+            _messages.update { it + chatMsg }
+        }
         if (PromptAttachments.clearsComposer(ownsComposer)) clearAttachments()
         Log.i(TAG, "Enqueued prompt (${trimmed.length}ch, ${pendingAttachments.size} attachments, origin=$origin), queue=${_promptQueue.value.size}")
     }
 
-    /** Remove a queued prompt and its chat message by prompt id. */
+    /**
+     * Remove a queued prompt and its chat message by prompt id. A prompt
+     * already claimed for sending (off the queue, persist in flight) is
+     * left alone: deleting only its bubble would send it invisibly.
+     */
     fun removeQueuedPrompt(promptId: String) {
-        _promptQueue.update { q -> q.filterNot { it.id == promptId } }
-        _messages.update { m -> m.filterNot { it.queuedPromptId == promptId } }
+        synchronized(promptQueueLock) {
+            var removed = false
+            _promptQueue.update { q ->
+                removed = q.any { it.id == promptId }
+                q.filterNot { it.id == promptId }
+            }
+            if (removed) {
+                _messages.update { m -> m.filterNot { it.queuedPromptId == promptId } }
+            }
+        }
     }
 
     /** Withdraw a queued message before it gets injected into the agent loop. */
@@ -9987,8 +10232,21 @@ class ChatViewModel(
         val msg = _messages.value.firstOrNull { it.id == messageId } ?: return
         if (!msg.isQueued) return
         val pid = msg.queuedPromptId ?: return
-        _promptQueue.update { q -> q.filterNot { it.id == pid } }
-        _messages.update { m -> m.filterNot { it.id == messageId } }
+        synchronized(promptQueueLock) {
+            var removed = false
+            _promptQueue.update { q ->
+                removed = q.any { it.id == pid }
+                q.filterNot { it.id == pid }
+            }
+            // Not on the queue any more = already claimed for sending; the
+            // withdraw missed its window and the bubble stays to flip to
+            // sent, instead of vanishing while the message goes out anyway.
+            if (!removed) {
+                Log.i(TAG, "Withdraw ignored, prompt already claimed for sending")
+                return
+            }
+            _messages.update { m -> m.filterNot { it.id == messageId } }
+        }
         Log.i(TAG, "Withdrew queued message, queue=${_promptQueue.value.size}")
     }
 
@@ -10054,12 +10312,15 @@ class ChatViewModel(
         // [T-loop-reminder-scheduled-exempt] A queued fire slipped in at a tool
         // boundary: exempt its poll now that it is about to run.
         if (scheduledInsert) toolLoopDetector.exemptNextCallForScheduledFire()
-        // [T-queue-dequeue-after-persist] The prompts stay ON the queue until
-        // their user row is persisted (see the dequeue after appendMessage
-        // below). This used to empty the queue here, ahead of four suspension
-        // points; a Stop inside that window made cancelStream find an empty
-        // queue, so resumeQueueAfterCancel never ran and the message was
-        // neither sent nor saved (its dashed bubble vanished on reopen).
+        // [T-queue-dequeue-after-persist] The prompts stay ON the queue
+        // through the suspension points below and are claimed atomically
+        // immediately before appendMessage (see claimQueuedBatch), then put
+        // back if that persist fails or is cancelled. Emptying the queue
+        // here, ahead of four suspension points, made a Stop inside that
+        // window find an empty queue, so resumeQueueAfterCancel never ran
+        // and the message was neither sent nor saved (its dashed bubble
+        // vanished on reopen); dequeuing only after the persist, as this
+        // did next, sent prompts withdrawn during the window anyway.
 
         // [T-android-queued-message-duplicated-on-inject] REMOVE the queued
         // placeholder bubbles (the ones enqueuePrompt added with
@@ -10141,28 +10402,51 @@ class ChatViewModel(
         // Persist the queued user message as its own DB row + append to
         // agentHistory so the next API call carries it.
         val userText = queuedTurn.text
-        // [T-android-paste-mediaref] Queued prompts carry markers too.
-        //
-        // sendMessage hands off to enqueuePrompt whenever a turn is already
-        // streaming, and it no longer expands markers before doing so — so
-        // without this the queued row would persist a literal `[Pasted#3]` and
-        // the model would receive the marker instead of the text.
-        val queuedPaste = buildPastedParts(userText, sid)
-        if (queuedPaste != null) {
-            _pastedTexts.value = _pastedTexts.value.filterNot { it.id in queuedPaste.consumedIds }
-        }
-        val userPartsJson = buildUserPartsJson(
-            userText,
-            prepared.mediaRefPartsJson,
-            prepared.attachedFilesXml,
-            bodyPartsJson = queuedPaste?.partsJson,
-        )
         val queuedSentTime = userPromptSentTime(sid, userText)  // [FIX-261029-09]
-        val userEntity = chatRepository.appendMessage(sid, "user", userPartsJson, sentTime = queuedSentTime)
-        // [T-queue-dequeue-after-persist] Dequeue only now that the row exists,
-        // with no suspension point in between. Filter by id rather than
-        // emptying: a prompt enqueued during the window above stays queued.
-        _promptQueue.update { q -> q.filterNot { it.id in queuedIds } }
+        // Claim the batch off the queue as the last step before persisting.
+        // Anything withdrawn / superseded / cleared during the suspends
+        // above is missing from the claim: sending the snapshot anyway was
+        // the resurrection. The combined text was built from the whole
+        // batch, so a partial claim aborts this round and the survivors go
+        // back on the queue to be re-batched without the withdrawn prompt
+        // at the next boundary (or the drain). Paste markers are only
+        // consumed after the claim, so an abort leaves them intact.
+        val claimed = claimQueuedBatch(queued)
+        if (claimed.size != queued.size) {
+            AppLogger.info(
+                TAG_STREAM,
+                "injectQueuedPromptsAsNewTurn: ${queued.size - claimed.size} of ${queued.size} " +
+                    "queued prompt(s) withdrawn before sending — aborting round, ${claimed.size} requeued",
+            )
+            requeueClaimedBatch(claimed)
+            return null
+        }
+        // Hoisted: agentHistory below reads queuedPaste.modelText.
+        var queuedPaste: PastedParts? = null
+        val userEntity = try {
+            // [T-android-paste-mediaref] Queued prompts carry markers too.
+            //
+            // sendMessage hands off to enqueuePrompt whenever a turn is already
+            // streaming, and it no longer expands markers before doing so — so
+            // without this the queued row would persist a literal `[Pasted#3]` and
+            // the model would receive the marker instead of the text.
+            queuedPaste = buildPastedParts(userText, sid)
+            queuedPaste?.let { paste ->
+                _pastedTexts.value = _pastedTexts.value.filterNot { it.id in paste.consumedIds }
+            }
+            val userPartsJson = buildUserPartsJson(
+                userText,
+                prepared.mediaRefPartsJson,
+                prepared.attachedFilesXml,
+                bodyPartsJson = queuedPaste?.partsJson,
+            )
+            chatRepository.appendMessage(sid, "user", userPartsJson, sentTime = queuedSentTime)
+        } catch (e: Exception) {
+            // Includes cancellation: a Stop during the persist puts the batch
+            // back for resumeQueueAfterCancel instead of losing it.
+            requeueClaimedBatch(queued)
+            throw e
+        }
         agentHistory.add(
             ChatAttachmentIngest.queuedHistoryMessage(
                 userText = userText,
@@ -10195,9 +10479,9 @@ class ChatViewModel(
             // see [T-android-midtask-msg-vanishes] above. Any bubble appended
             // while we were persisting (another enqueue, a system notice) is
             // preserved; only the placeholders we are replacing are removed.
-            _messages.value = _messages.value.filterNot { m ->
+            _messages.update { msgs -> msgs.filterNot { m ->
                 m.queuedPromptId != null && queuedIds.contains(m.queuedPromptId)
-            }
+            } }
             updateAssistantMessage(
                 finishedAssistantId,
                 finishedAccumulatedText,
@@ -10225,7 +10509,7 @@ class ChatViewModel(
                 isAwaitingModelResponse = true,
                 thinkingLevel = _thinkingLevel.value,
             )
-            _messages.value = _messages.value + queuedUserMsg + nextAssistantMsg
+            _messages.update { it + queuedUserMsg + nextAssistantMsg }
             // Note: ChatScreen's `lastUserAppendMs` (the trailing-row
             // ScrollPin send-grace window) is updated reactively by
             // ChatScreen's `LaunchedEffect(messages.size)` user-send hook
@@ -10258,6 +10542,9 @@ class ChatViewModel(
      */
     private fun dropConsumedJobCards() {
         val registry = com.openminis.app.sandbox.ShellJobRegistry
+        // Under the queue lock so the snapshot cannot name a prompt a claim
+        // has just taken (its bubble would be deleted while it sends).
+        synchronized(promptQueueLock) {
         val stale = _promptQueue.value.filter { prompt ->
             if (prompt.origin != QueuedPromptOrigin.PROGRAMMATIC) return@filter false
             val lines = prompt.text.lineSequence().take(2).toList()
@@ -10270,6 +10557,7 @@ class ChatViewModel(
         _promptQueue.update { q -> q.filterNot { it.id in staleIds } }
         _messages.update { m -> m.filterNot { it.queuedPromptId in staleIds } }
         AppLogger.info(TAG_STREAM, "[fix48] withdrew ${stale.size} consumed job card(s) before feeding")
+        }
     }
 
     private suspend fun drainQueuedPrompts(
@@ -10297,10 +10585,12 @@ class ChatViewModel(
             // own turn (fires travel alone): exempt its poll.
             if (queued.any { it.isScheduledFire }) toolLoopDetector.exemptNextCallForScheduledFire()
             // [T-queue-dequeue-after-persist] Same as injectQueuedPromptsAsNewTurn:
-            // the prompts leave the queue (and their bubbles flip to "sent") only
-            // after appendMessage below, so a Stop during the suspending persist
-            // leaves them queued for cancelStream's resumeQueueAfterCancel instead
-            // of losing them.
+            // the batch stays queued through the suspends below, is claimed
+            // atomically immediately before appendMessage, and goes back on
+            // the queue if that persist fails or is cancelled, so a Stop
+            // during the persist leaves it for cancelStream's
+            // resumeQueueAfterCancel instead of losing it — and a withdraw
+            // during the suspends is honoured instead of resurrected.
             Log.i(TAG, "📨[DRAIN] Draining ${queued.size} queued prompt(s): " +
                 queued.joinToString(", ") { "${it.id}=\"${it.text.take(20)}...\"" })
             val queuedIds = queued.map { it.id }.toSet()
@@ -10319,23 +10609,45 @@ class ChatViewModel(
             val combinedParts = queuedTurn.parts
 
             val userText = queuedTurn.text
-            // [T-android-paste-mediaref] Same marker handling as the mid-loop
-            // inject path above — see the note there for why queued prompts
-            // need it at all.
-            val drainPaste = buildPastedParts(userText, sid)
-            if (drainPaste != null) {
-                _pastedTexts.value =
-                    _pastedTexts.value.filterNot { it.id in drainPaste.consumedIds }
-            }
-            val userPartsJson = buildUserPartsJson(
-                userText,
-                prepared.mediaRefPartsJson,
-                prepared.attachedFilesXml,
-                bodyPartsJson = drainPaste?.partsJson,
-            )
             val drainSentTime = userPromptSentTime(sid, userText)  // [FIX-261029-09]
-            val drainedRow = chatRepository.appendMessage(sid, "user", userPartsJson, sentTime = drainSentTime)
-            _promptQueue.update { q -> q.filterNot { it.id in queuedIds } }
+            // Claim before persisting, as in injectQueuedPromptsAsNewTurn: a
+            // partial claim means part of the snapshot was withdrawn /
+            // superseded / cleared during the suspends above. Requeue the
+            // survivors and go round again; each such round drops at least
+            // one prompt, so this cannot spin.
+            val claimed = claimQueuedBatch(queued)
+            if (claimed.size != queued.size) {
+                AppLogger.info(
+                    TAG_STREAM,
+                    "📨[DRAIN] ${queued.size - claimed.size} of ${queued.size} queued prompt(s) " +
+                        "withdrawn before sending — requeueing ${claimed.size} survivor(s)",
+                )
+                requeueClaimedBatch(claimed)
+                continue
+            }
+            val drainedRow = try {
+                // [T-android-paste-mediaref] Same marker handling as the mid-loop
+                // inject path above — see the note there for why queued prompts
+                // need it at all. After the claim, so an aborted round does
+                // not consume the markers.
+                val drainPaste = buildPastedParts(userText, sid)
+                if (drainPaste != null) {
+                    _pastedTexts.value =
+                        _pastedTexts.value.filterNot { it.id in drainPaste.consumedIds }
+                }
+                val userPartsJson = buildUserPartsJson(
+                    userText,
+                    prepared.mediaRefPartsJson,
+                    prepared.attachedFilesXml,
+                    bodyPartsJson = drainPaste?.partsJson,
+                )
+                chatRepository.appendMessage(sid, "user", userPartsJson, sentTime = drainSentTime)
+            } catch (e: Exception) {
+                // Includes cancellation: the batch goes back for
+                // resumeQueueAfterCancel instead of being lost mid-persist.
+                requeueClaimedBatch(queued)
+                throw e
+            }
             // Flip isQueued=false on corresponding chat messages so they render as sent.
             // T189: also clear queuedPromptId so a later retry of this bubble
             // doesn't try to drop a phantom queue entry (and so the field state
@@ -10348,11 +10660,11 @@ class ChatViewModel(
             // bubbles over one row is exactly the skew counting gets wrong
             // (editing the second of two merged prompts cut the NEXT turn and
             // left the merged row, old text included, in the model's context).
-            _messages.value = _messages.value.map { m ->
+            _messages.update { msgs -> msgs.map { m ->
                 if (m.queuedPromptId != null && queuedIds.contains(m.queuedPromptId)) {
                     m.copy(isQueued = false, queuedPromptId = null, sourceDbIds = listOf(drainedRow.id))
                 } else m
-            }
+            } }
 
             agentHistory.add(ChatAttachmentIngest.queuedHistoryMessage(
                 userText = userText,
@@ -10816,12 +11128,29 @@ class ChatViewModel(
                 // [audit-leftover-4] The check walks the full history (and
                 // may re-plan the trim over it): seconds on a big session.
                 // It was deferred past the first frame but still ran on
-                // Main, freezing the UI it had just unblocked. State it
-                // touches is StateFlow/trim-plan fields; the send claim
-                // above means no concurrent send can race it.
-                val action = withContext(Dispatchers.Default) { checkContextBeforeSend() }
+                // Main, freezing the UI it had just unblocked.
+                // [audit-r2] The claim does NOT stop Main mutating
+                // agentHistory (Stop, then a fresh send, queue/steer adds)
+                // while Default walks it — snapshot here on Main (shallow
+                // copy; entries are immutable) and measure the snapshot.
+                // Trim/cache shared state is lock/atomic-guarded at its
+                // declaration; see checkContextBeforeSend.
+                val historySnapshot = agentHistory.toList()
+                val action = withContext(Dispatchers.Default) { checkContextBeforeSend(historySnapshot) }
                 AppLogger.info(TAG_STREAM, "[SendPerf] deferredContextGate ms=${android.os.SystemClock.elapsedRealtime() - gateStart} action=$action history=${agentHistory.size}")
                 if (action != PreSendContextAction.PROCEED) {
+                    // [audit-r2] Stopped/superseded during the check: the
+                    // hold would park (and later re-send) a stopped prompt
+                    // and clear a successor's claim. Bail; draft back only
+                    // if Stop is still the last word.
+                    if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                        AppLogger.info(TAG_STREAM, "send stopped during context gate - not holding")
+                        if (sendIngestStopped.get()) {
+                            _canResume.value = false
+                            if (!headless) restoreDraftAfterStoppedSend(text, currentAttachments)
+                        }
+                        return@launch
+                    }
                     // Nothing was stored. As when the check ran up front, the
                     // composer keeps the files (a compaction's re-send takes
                     // them from there); the text is parked by the hold.
@@ -10840,6 +11169,22 @@ class ChatViewModel(
                     restoreDraftAfterStoppedSend(text, currentAttachments)
                     return@launch
                 }
+            }
+            // [audit-r2] Stop (or Stop + a fresh send claiming the turn)
+            // during the load/context gate: this setup no longer owns the
+            // turn. Bail before ensureSession/supersede/truncate/persist
+            // touch shared state under the successor. Draft back only
+            // when Stop is still the last word (a successor reset
+            // sendIngestStopped and owns the composer now). The finally
+            // below likewise only clears _isStreaming for its own
+            // generation, so it cannot unclaim the successor.
+            if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                AppLogger.info(TAG_STREAM, "send stopped before setup - aborting")
+                if (sendIngestStopped.get()) {
+                    _canResume.value = false
+                    if (!headless) restoreDraftAfterStoppedSend(text, currentAttachments)
+                }
+                return@launch
             }
             // Ensure session exists in DB (creates on first message for draft sessions)
             val activeSessionId = ensureSession(SessionCreationReason.SEND)
@@ -10875,8 +11220,13 @@ class ChatViewModel(
                 ?: run {
                     // Stop's clean-up offers Resume for the turn it stopped;
                     // here no turn was started and nothing was stored.
-                    _canResume.value = false
-                    if (!headless) restoreDraftAfterStoppedSend(text, currentAttachments)
+                    // [audit-r2] If a successor already claimed the turn it
+                    // reset sendIngestStopped and owns the composer/resume
+                    // state — restoring this draft over it would clobber it.
+                    if (sendIngestStopped.get()) {
+                        _canResume.value = false
+                        if (!headless) restoreDraftAfterStoppedSend(text, currentAttachments)
+                    }
                     return@launch
                 }
 
@@ -10886,8 +11236,9 @@ class ChatViewModel(
             // left-out notice was already shown by the ingest.
             if (trimmed.isBlank() && currentAttachments.isNotEmpty() && prepared.isEmpty) {
                 AppLogger.warning(TAG_STREAM, "send: no text and every attachment was left out - nothing sent")
-                _isStreaming.value = false
-                _canResume.value = false
+                // [audit-r2] Generation-guarded: a successor's claim stands.
+                if (sendGeneration.get() == mySendGeneration) _isStreaming.value = false
+                if (sendIngestStopped.get() || sendGeneration.get() == mySendGeneration) _canResume.value = false
                 return@launch
             }
 
@@ -10912,8 +11263,34 @@ class ChatViewModel(
             )
             // [FIX-261029-09] The time the model is told, stored with the prompt.
             val sentTime = userPromptSentTime(activeSessionId, trimmed)
+            // [audit-r2] Last ownership check before the row lands: a send
+            // stopped (and possibly superseded) during ingest used to
+            // persist anyway, and its append could complete AFTER the
+            // successor's — transcript order reversed vs claim order.
+            // Stopped-before-persist now behaves like stopped-during-
+            // ingest: nothing stored, draft back. (Stop landing during
+            // the append itself can still order this row after a
+            // successor's; there is no single-row delete to undo it, and
+            // the in-memory add below is skipped in that case.)
+            if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                AppLogger.info(TAG_STREAM, "send stopped before persist - nothing stored")
+                if (sendIngestStopped.get()) {
+                    _canResume.value = false
+                    if (!headless) restoreDraftAfterStoppedSend(text, currentAttachments)
+                }
+                return@launch
+            }
             val persistedUser = chatRepository.appendMessage(activeSessionId, "user", userPartsJson, sentTime = sentTime)
             userMessagePersisted = true
+            // [audit-r2] A successor claimed the turn while the append was
+            // in flight (it reset sendIngestStopped): the row is in the DB
+            // and will surface on reload, but adding it to _messages /
+            // agentHistory now would land it after the successor's message
+            // and mutate agentHistory under its running loop.
+            if (sendGeneration.get() != mySendGeneration && !sendIngestStopped.get()) {
+                AppLogger.info(TAG_STREAM, "send superseded during persist - skipping in-memory add")
+                return@launch
+            }
 
             val userMsg = ChatMessage(
                 id = persistedUser.id,
@@ -11017,7 +11394,7 @@ class ChatViewModel(
             // user message is already persisted, so just don't start.
             if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
                 AppLogger.info(TAG_STREAM, "send stopped during setup - not launching streamJob")
-                _canResume.value = false
+                if (sendIngestStopped.get()) _canResume.value = false
                 return@launch
             }
             _isStreaming.value = true
@@ -11138,14 +11515,28 @@ class ChatViewModel(
                 // cleared, and the user got neither error nor draft back.
                 AppLogger.error(TAG_STREAM, "send setup failed: ${e.javaClass.simpleName}: ${e.message}")
                 Log.e(TAG, "Send setup failed", e)
-                setInlineError(e.message ?: "Failed to send message")
-                if (!userMessagePersisted && !headless) {
+                // [audit-r2] A superseded setup's failure must not stamp an
+                // inline error / draft over the successor's turn.
+                if (sendGeneration.get() == mySendGeneration) {
+                    setInlineError(e.message ?: "Failed to send message")
+                }
+                if (!userMessagePersisted && !headless &&
+                    (sendGeneration.get() == mySendGeneration || sendIngestStopped.get())
+                ) {
                     restoreDraftAfterStoppedSend(text, currentAttachments)
                 }
             } finally {
-                if (!streamLaunched) {
+                // [audit-r2] THE stale-finally race: send1 stopped in setup,
+                // send2 claimed _isStreaming, then send1's finally cleared
+                // it unconditionally — Stop button gone mid-turn, a third
+                // send slipping past the entry guard. Only the generation
+                // that still owns the turn may clear the claim. (Stop with
+                // no successor already cleared it in cancelStream.)
+                if (!streamLaunched && sendGeneration.get() == mySendGeneration) {
                     AppLogger.info(TAG_STREAM, "send _isStreaming=false (setup aborted)")
                     _isStreaming.value = false
+                } else if (!streamLaunched) {
+                    AppLogger.info(TAG_STREAM, "send _isStreaming SKIPPED (stale setup generation)")
                 }
             }
         }
@@ -11432,6 +11823,9 @@ class ChatViewModel(
         // T145: claim _isStreaming synchronously — see retryFromMessage for rationale.
         AppLogger.info(TAG_STREAM, "retryLast _isStreaming=true (sync, sid=$activeSessionId)")
         _isStreaming.value = true
+        // [audit-r2] Generation claim — see rerunFromToolBlock.
+        sendIngestStopped.set(false)
+        val mySendGeneration = sendGeneration.incrementAndGet()
 
         viewModelScope.launch {
             var streamLaunched = false
@@ -11448,6 +11842,12 @@ class ChatViewModel(
             // shouldn't be unlearned just because the next turn errored.
             if (poppedAssistant != null) {
                 val dbMessages = chatRepository.loadMessages(sid)
+                // [audit-r2] Stopped/superseded during the load: the
+                // delete below could cut the successor's rows.
+                if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                    AppLogger.info(TAG_STREAM, "retryLast stopped during setup - aborting before DB cleanup")
+                    return@launch
+                }
                 val trailingAssistantSortOrder = dbMessages
                     .lastOrNull { it.role == "assistant" }?.sortOrder
                 if (trailingAssistantSortOrder != null) {
@@ -11464,6 +11864,10 @@ class ChatViewModel(
                 )
             }
 
+            if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                AppLogger.info(TAG_STREAM, "retryLast stopped during setup - aborting before OAuth")
+                return@launch
+            }
             // Refresh OAuth token if needed
             if ((provider as? com.openminis.app.provider.anthropic.AnthropicProvider)?.isOAuth == true) {
                 try {
@@ -11497,6 +11901,11 @@ class ChatViewModel(
                 else "$prefix\n\n${baseSystemPrompt ?: ""}"
             } else baseSystemPrompt
 
+            // [audit-r2] Stop may have landed during DB/OAuth/prompt setup.
+            if (sendIngestStopped.get() || sendGeneration.get() != mySendGeneration) {
+                AppLogger.info(TAG_STREAM, "retryLast stopped during setup - not launching streamJob")
+                return@launch
+            }
             // _isStreaming was already set synchronously at the top.
             streamLaunched = true
             // [T-new-limits] Children never take a session slot; captured once.
@@ -11571,8 +11980,17 @@ class ChatViewModel(
                 }
                 AppLogger.info(TAG_STREAM, "retryLast streamJob EXIT")
             }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // [audit-r2] Setup catch — see rerunFromToolBlock.
+                AppLogger.error(TAG_STREAM, "retryLast setup failed: ${e.javaClass.simpleName}: ${e.message}")
+                Log.e(TAG, "retryLast setup failed", e)
+                if (sendGeneration.get() == mySendGeneration) {
+                    setInlineError(e.message ?: "Failed to retry")
+                }
             } finally {
-                if (!streamLaunched) {
+                if (!streamLaunched && sendGeneration.get() == mySendGeneration) {
                     AppLogger.info(TAG_STREAM, "retryLast _isStreaming=false (setup aborted)")
                     _isStreaming.value = false
                 }
@@ -15558,6 +15976,14 @@ class ChatViewModel(
 
                         resultParts.add(ToolResultWrap.part(id, name, outputForLLMWithNote, result))
                             } finally {
+                                // [audit-leftover-7] The check() reservation is
+                                // released here unconditionally: record() on
+                                // the paths that reach it already removed it
+                                // (this is then a no-op), but a Stop or an
+                                // exception between check and record used to
+                                // strand the pending entry forever, counting
+                                // against every later identical call.
+                                toolLoopDetector.releasePending(id)
                                 SessionActivityTracker.toolFinished()
                             }
                         }
@@ -16428,8 +16854,15 @@ class ChatViewModel(
             clearDelegateOverride(toolId)
             return reject("child_start_failed", "The helper session did not start ($outcome).")
         }
-        registry.markRunning(job.id, child.id) {
-            if (childVm.isStreaming.value) childVm.cancelStream()
+        if (!registry.markRunning(job.id, child.id) {
+                if (childVm.isStreaming.value) childVm.cancelStream()
+            }) {
+            // Stopped while PENDING, before the hook existed: the prompt
+            // above already started the child, and no cancel hook will ever
+            // fire for this closed job — stop it here.
+            withContext(Dispatchers.Main) { childVm.cancelStream() }
+            clearDelegateOverride(toolId)
+            return reject("child_cancelled", "The sub agent was stopped before it started.")
         }
         // [T-subagent-termination] `running` until an ending path replaces it;
         // still `running` later with no live run reads as `interrupted`.
@@ -20418,8 +20851,13 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                     return@launch
                 }
                 AppLogger.warning(TAG, "resumeQueueAfterCancel: no provider, dropping queue")
-                _promptQueue.value = emptyList()
-                _messages.value = _messages.value.filterNot { it.isQueued }
+                // Locked queue+bubble drop, as in clearChat: a concurrent
+                // enqueue must not lose its bubble while keeping its queue
+                // entry, or keep a dashed bubble with nothing queued.
+                synchronized(promptQueueLock) {
+                    _promptQueue.value = emptyList()
+                    _messages.update { m -> m.filterNot { it.isQueued } }
+                }
                 return@launch
             }
             var provider: LLMProvider = initialProvider

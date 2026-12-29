@@ -49,3 +49,22 @@ func TestStatusFailureSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestClearRouteCacheDropsSnapshot(t *testing.T) {
+	cacheMu.Lock()
+	cache = routeCache{at: time.Now(), running: true, state: "Running", exit: true, failures: 3,
+		prefixes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}}
+	gen := cacheGen
+	cacheMu.Unlock()
+
+	clearRouteCache()
+
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	if cache.running || cache.exit || len(cache.prefixes) != 0 || cache.failures != 0 || cache.state != "Stopped" {
+		t.Fatalf("snapshot not cleared: %+v", cache)
+	}
+	if cacheGen != gen+1 {
+		t.Fatalf("generation not bumped: %d -> %d", gen, cacheGen)
+	}
+}

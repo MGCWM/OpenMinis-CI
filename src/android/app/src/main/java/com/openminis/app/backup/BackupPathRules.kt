@@ -57,6 +57,14 @@ internal object BackupPathRules {
 
     private fun Char.isAsciiLetter() = this in 'a'..'z' || this in 'A'..'Z'
 
+    /**
+     * [audit2-C3] A blob reference from the package index: exactly 64
+     * lowercase hex chars. Anything else (notably `../../...`) must never be
+     * spliced into a host path.
+     */
+    fun isSha256Hex(sha: String): Boolean =
+        sha.length == 64 && sha.all { it in '0'..'9' || it in 'a'..'f' }
+
     /** Why a file index line was not used. */
     enum class LineRejection(val label: String) {
         NOT_JSON("not a JSON object"),

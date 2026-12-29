@@ -79,7 +79,7 @@ class PhotosOffloadHandler(private val context: Context) : NativeOffloadHandler 
                 // the helper's own offloads dir while the result pointed it at
                 // /var/minis/offloads/..., a path its shell then could not read.
                 "export" -> {
-                    val caller = OffloadCallerSession.resolve(request.sessionId)
+                    val caller = OffloadCallerSession.resolve(request.gateSessionId)
                     AppLogger.info(TAG, "export caller=${caller.sid?.take(8) ?: "nil"} via=${caller.source}")
                     handleExport(args, caller.sid)
                 }

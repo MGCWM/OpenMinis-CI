@@ -144,6 +144,7 @@ class ClaudeOAuthManager(context: Context, instanceId: String) : OAuthManager(co
             val (code, state) = suspendCancellableCoroutine<Pair<String, String?>> { cont ->
                 val server = OAuthCallbackServer(
                     callbackPort,
+                    expectedState = { loadOAuthString("state") },
                     // [T-oauth-callback-double-resume] Denied / failed on the
                     // provider's page: end the sign-in now with its reason.
                     onError = { err -> if (cont.isActive) cont.resumeWithException(err.toException(context)) },
@@ -295,6 +296,13 @@ class ClaudeOAuthManager(context: Context, instanceId: String) : OAuthManager(co
      */
     suspend fun refreshTokenClassified(): RefreshOutcome = withContext(Dispatchers.IO) {
         val mutex = mutexFor(instanceId)
+        // Snapshot BEFORE the lock (base-class pattern): comparing two
+        // reads taken inside the lock can never differ, so the old
+        // coalesce check was dead code and every queued refresher spent
+        // the rotating refresh token again.
+        val prior = loadStoredTokens()
+        val priorRefresh = prior?.optString("refresh_token", "") ?: ""
+        val priorExpireAt = prior?.optLong("expire_at", 0) ?: 0
         mutex.withLock {
             val stored = loadStoredTokens() ?: return@withLock RefreshOutcome.NO_TOKEN
             val refreshTokenValue = stored.optString("refresh_token", "")
@@ -305,9 +313,11 @@ class ClaudeOAuthManager(context: Context, instanceId: String) : OAuthManager(co
             // network again. Detected by comparing expire_at to what we saw
             // entering the lock — a different value means another coroutine
             // already refreshed.
-            val priorExpireAt = stored.optLong("expire_at", 0)
-            val freshCheck = loadStoredTokens()?.optLong("expire_at", 0) ?: 0
-            if (freshCheck > priorExpireAt && freshCheck > System.currentTimeMillis()) {
+            val expireAt = stored.optLong("expire_at", 0)
+            if (priorRefresh.isNotEmpty() &&
+                (refreshTokenValue != priorRefresh ||
+                    (expireAt > priorExpireAt && expireAt > System.currentTimeMillis()))
+            ) {
                 Log.d(TAG, "Refresh skipped — fresher token already present (concurrent refresh coalesced)")
                 return@withLock RefreshOutcome.SUCCESS
             }

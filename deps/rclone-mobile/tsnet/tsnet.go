@@ -147,6 +147,9 @@ func Start(authKey, hostname, stateDir string) error {
 	if running {
 		return nil
 	}
+	// A fresh node life starts with no routing view: never serve the
+	// previous node's exit/prefix snapshot while this one comes up.
+	clearRouteCache()
 	// Never upload logs (logpolicy then uses a no-op transport); envknob
 	// reads it when the node starts. Only in a build that has log upload at
 	// all: the app builds pass ts_omit_logtail, so they never touch the
@@ -199,6 +202,8 @@ func Stop() error {
 	ln, s := socks, srv
 	socks, srv = nil, nil
 	mu.Unlock()
+	// Drop the routing snapshot with the node (see clearRouteCache).
+	clearRouteCache()
 	if ln != nil {
 		ln.Close()
 	}

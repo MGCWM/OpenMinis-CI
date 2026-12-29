@@ -94,16 +94,24 @@ class MCPOAuthDiscovery(
         withContext(Dispatchers.IO) {
             val mcpUrl = serverUrl.trim().toHttpUrlOrNull()
                 ?: throw McpDiscoveryException(McpDiscoveryException.Kind.BAD_SERVER_URL)
+            // [audit-r2] Discovery metadata is attacker-controlled input:
+            // without a scheme check a malicious/compromised server can
+            // point the token/registration endpoints at plain http (secret
+            // exfiltration) or at LAN addresses (SSRF via probe/DCR).
+            // https everywhere, loopback excepted (local dev servers).
+            requireSecureUrl(mcpUrl.toString(), McpDiscoveryException.Kind.BAD_SERVER_URL)
 
             // 1. Unauthenticated probe. A 401 is the EXPECTED answer here.
             AppLogger.info(TAG, "[DCR] probing $mcpUrl")
             val resourceMetaUrl = probeForResourceMetadata(mcpUrl.toString())
+            requireSecureUrl(resourceMetaUrl, McpDiscoveryException.Kind.BAD_SERVER_URL)
 
             // 2. RFC 9728 -> authorization_servers[]
             val resourceMeta = getJson(resourceMetaUrl, "protected-resource")
             val servers = resourceMeta.optJSONArray("authorization_servers")
             val asBase = servers?.optString(0, "").orEmpty()
             if (asBase.isEmpty()) throw McpDiscoveryException(McpDiscoveryException.Kind.NO_AUTHORIZATION_SERVER)
+            requireSecureUrl(asBase, McpDiscoveryException.Kind.BAD_AUTHORIZATION_SERVER_URL)
             // Several are allowed; the first is the spec's own ordering hint.
             if ((servers?.length() ?: 0) > 1) {
                 AppLogger.info(TAG, "[DCR] ${servers?.length()} authorization servers offered - using the first: $asBase")
@@ -117,6 +125,8 @@ class MCPOAuthDiscovery(
             if (authEndpoint.isEmpty() || tokenEndpoint.isEmpty()) {
                 throw McpDiscoveryException(McpDiscoveryException.Kind.METADATA_INCOMPLETE)
             }
+            requireSecureUrl(authEndpoint, McpDiscoveryException.Kind.METADATA_INCOMPLETE)
+            requireSecureUrl(tokenEndpoint, McpDiscoveryException.Kind.METADATA_INCOMPLETE)
             // PKCE S256 is mandatory under OAuth 2.1: a server that lists its
             // methods without S256 cannot complete this flow, so say so now.
             meta.optJSONArray("code_challenge_methods_supported")?.let { methods ->
@@ -127,6 +137,9 @@ class MCPOAuthDiscovery(
 
             // 4. DCR, or the documented fallback.
             val registration = meta.optString("registration_endpoint", "")
+            if (registration.isNotEmpty()) {
+                requireSecureUrl(registration, McpDiscoveryException.Kind.BAD_REGISTRATION_ENDPOINT)
+            }
             if (registration.isEmpty()) {
                 AppLogger.info(TAG, "[DCR] issuer=$issuer advertises no registration_endpoint - manual fallback")
                 throw McpDiscoveryException(McpDiscoveryException.Kind.DCR_UNSUPPORTED, issuer)
@@ -198,6 +211,13 @@ class MCPOAuthDiscovery(
     /** Send an unauthenticated request and read the challenge. Falls back to
      *  the well-known path when a server 401s without the header - some omit
      *  it although RFC 9728 §5.1 says MUST. */
+    private fun requireSecureUrl(url: String, kind: McpDiscoveryException.Kind) {
+        if (!isSecureEndpoint(url)) {
+            AppLogger.warning(TAG, "[DCR] refusing non-https endpoint: $url")
+            throw McpDiscoveryException(kind, "endpoint must use https: $url")
+        }
+    }
+
     private fun probeForResourceMetadata(mcpUrl: String): String {
         val req = Request.Builder()
             .url(mcpUrl)
@@ -321,6 +341,17 @@ class MCPOAuthDiscovery(
          * (RFC 9728 §5.1). Tolerates parameter order, extra parameters, and
          * unquoted values, which real servers vary on.
          */
+        /** https, or http only to a loopback host (local dev MCP servers,
+         *  same exception the redirect URI already gets). Anything else -
+         *  plain http to a remote host, non-http schemes OkHttp would
+         *  refuse anyway - is rejected before any request is made. */
+        fun isSecureEndpoint(url: String): Boolean {
+            val parsed = url.toHttpUrlOrNull() ?: return false
+            if (parsed.isHttps) return true
+            val host = parsed.host.lowercase()
+            return host == "localhost" || host == "::1" || host.startsWith("127.")
+        }
+
         fun resourceMetadataUrl(header: String): String? {
             val at = header.indexOf("resource_metadata", ignoreCase = true)
             if (at < 0) return null

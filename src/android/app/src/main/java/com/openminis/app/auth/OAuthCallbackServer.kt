@@ -1,8 +1,6 @@
 package com.openminis.app.auth
 
 import android.util.Log
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.net.ServerSocket
 import java.net.URI
 
@@ -23,6 +21,15 @@ import java.net.URI
 class OAuthCallbackServer(
     private val port: Int,
     private val fallbackPorts: List<Int> = emptyList(),
+    /**
+     * The state this flow sent, read at callback time (some flows generate
+     * it after constructing the server). When it returns non-null, a code
+     * or error whose state does not match is answered 400 and does NOT
+     * consume the one-shot flow: any local app/page could otherwise kill
+     * a sign-in with one forged GET. Null = the provider sends no state
+     * (OpenRouter), so there is nothing to check.
+     */
+    private val expectedState: () -> String? = { null },
     private val onError: (OAuthCallbackError) -> Unit,
     private val onCode: (code: String, state: String?) -> Unit,
 ) {
@@ -54,6 +61,7 @@ class OAuthCallbackServer(
                         error = error.ifEmpty { "unknown_error" },
                         description = params["error_description"]?.takeIf { it.isNotBlank() },
                     ),
+                    params["state"],
                 )
             }
             return CallbackRequest.Other
@@ -159,12 +167,17 @@ class OAuthCallbackServer(
 
     internal sealed class CallbackRequest {
         data class Code(val code: String, val state: String?) : CallbackRequest()
-        data class Error(val error: OAuthCallbackError) : CallbackRequest()
+        data class Error(val error: OAuthCallbackError, val state: String? = null) : CallbackRequest()
         object Other : CallbackRequest()
     }
 
     private var serverSocket: ServerSocket? = null
     @Volatile private var running = false
+
+    /** Serializes start()/stop() so a fast stop->start cannot leak a port
+     *  or let the old accept thread tear down its successor. */
+    private val lifecycle = Any()
+    private var generation = 0
 
     /** Set by the first of success / error / stop; everything later is a no-op. */
     private val finished = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -217,127 +230,68 @@ class OAuthCallbackServer(
         id?.let { com.openminis.app.service.OAuthWaitKeepAlive.end(it, "$reason port=$boundPort") }
     }
 
-    fun start() {
-        running = true
-        // Before the browser opens (every caller starts the server right
-        // before launching it, from the user's tap): the app is still in the
-        // foreground, where starting a foreground service is allowed.
-        val token = com.openminis.app.service.OAuthWaitKeepAlive.begin("oauth-callback port=$port")
-        keepAlive.getAndSet(token)
-            ?.let { com.openminis.app.service.OAuthWaitKeepAlive.end(it, "restarted port=$port") }
+    /**
+     * Bind synchronously, then accept on a thread. Returns false (and
+     * delivers [onError]) when no port could be bound, so callers never
+     * open a browser against a dead port or read a stale [boundPort]
+     * (OpenRouter builds its callback_url from it immediately).
+     */
+    fun start(): Boolean {
+        val socket: ServerSocket
+        val token: String
+        val gen: Int
+        synchronized(lifecycle) {
+            // Restart on the same instance: close whatever a previous
+            // start left and re-arm the one-shot gate.
+            try { serverSocket?.close() } catch (_: Exception) {}
+            serverSocket = null
+            finished.set(false)
+            running = true
+            gen = ++generation
+            // Before the browser opens (every caller starts the server right
+            // before launching it, from the user's tap): the app is still in the
+            // foreground, where starting a foreground service is allowed.
+            token = com.openminis.app.service.OAuthWaitKeepAlive.begin("oauth-callback port=$port")
+            keepAlive.getAndSet(token)
+                ?.let { com.openminis.app.service.OAuthWaitKeepAlive.end(it, "restarted port=$port") }
+            val portsToTry = listOf(port) + fallbackPorts
+            var boundSocket: ServerSocket? = null
+            for (p in portsToTry) {
+                try {
+                    // Loopback only: the redirect comes from this device's browser;
+                    // binding all interfaces let any LAN host race the callback.
+                    boundSocket = ServerSocket(p, 50, java.net.InetAddress.getByName("127.0.0.1"))
+                    boundPort = p
+                    break
+                } catch (e: Exception) {
+                    Log.w(TAG, "Port $p unavailable (${e.javaClass.simpleName}), trying next...")
+                }
+            }
+            if (boundSocket == null) {
+                running = false
+                Log.e(TAG, "All ports unavailable: $portsToTry")
+                releaseKeepAlive("bind-failed", token)
+                if (finish()) {
+                    onError(OAuthCallbackError("callback_port_unavailable", "Could not listen on port $port"))
+                }
+                return false
+            }
+            socket = boundSocket
+            serverSocket = socket
+            Log.d(TAG, "Listening on port $boundPort")
+            // A new flow on this port: the previous flow's answer is not this one's.
+            served.remove(boundPort)
+            listening[boundPort] = this
+        }
         Thread {
             try {
-                val portsToTry = listOf(port) + fallbackPorts
-                var bound = false
-                for (p in portsToTry) {
+                while (running && generation == gen) {
+                    val client = try { socket.accept() } catch (e: Exception) { break }
                     try {
-                        // Loopback only: the redirect comes from this device's browser;
-                        // binding all interfaces let any LAN host race the callback.
-                        serverSocket = ServerSocket(p, 50, java.net.InetAddress.getByName("127.0.0.1"))
-                        boundPort = p
-                        bound = true
-                        break
-                    } catch (e: java.net.BindException) {
-                        Log.w(TAG, "Port $p in use, trying next...")
-                    }
-                }
-                if (!bound) {
-                    Log.e(TAG, "All ports unavailable: $portsToTry")
-                    releaseKeepAlive("bind-failed", token)
-                    return@Thread
-                }
-                Log.d(TAG, "Listening on port $boundPort")
-                // A new flow on this port: the previous flow's answer is not this one's.
-                served.remove(boundPort)
-                listening[boundPort] = this
-                while (running) {
-                    val socket = serverSocket?.accept() ?: break
-                    try {
-                        val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
-                        val requestLine = reader.readLine() ?: continue
-                        Log.d(TAG, "Request: ${OAuthLogRedaction.url(requestLine)}") // [T-android-oauth-log-redact]
-
-                        // CORS preflight for providers (e.g. xAI) that
-                        // OPTIONS /callback from their authorization page
-                        // before redirecting the browser. Without this we
-                        // return a 404 to the preflight and the browser
-                        // never follows the redirect — OAuth stalls.
-                        // Read the rest of the headers to find Origin and
-                        // only echo back permissive CORS for known xAI hosts.
-                        if (requestLine.startsWith("OPTIONS")) {
-                            var origin: String? = null
-                            while (true) {
-                                val h = reader.readLine() ?: break
-                                if (h.isEmpty()) break
-                                val lower = h.lowercase()
-                                if (lower.startsWith("origin:")) {
-                                    origin = h.substringAfter(":").trim()
-                                }
-                            }
-                            val trustedHosts = listOf("auth.x.ai", "accounts.x.ai")
-                            val allowOrigin = if (origin != null && trustedHosts.any { origin!!.contains(it) }) {
-                                origin
-                            } else {
-                                "null"
-                            }
-                            val pre = "HTTP/1.1 204 No Content\r\n" +
-                                "Access-Control-Allow-Origin: $allowOrigin\r\n" +
-                                "Access-Control-Allow-Methods: GET, OPTIONS\r\n" +
-                                "Access-Control-Allow-Headers: *\r\n" +
-                                "Access-Control-Max-Age: 600\r\n" +
-                                "Connection: close\r\n\r\n"
-                            socket.getOutputStream().write(pre.toByteArray())
-                            socket.close()
-                            continue
-                        }
-
-                        when (val req = parseRequest(requestLine)) {
-                            is CallbackRequest.Code -> {
-                                // [T-android-oauth-foreground-exchange] Not "complete": the app still has
-                                // to exchange the code, and it can only do that once the user is
-                                // back in Minis (background network is blocked). Say so, so the
-                                // user returns rather than waiting on a tab that already "succeeded".
-                                // ASCII only: Content-Length below is computed from String.length.
-                                val html = successPage(com.openminis.app.BuildConfig.APPLICATION_ID)
-                                val response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${html.length}\r\nConnection: close\r\n\r\n$html"
-                                // Before the write: the browser can hand the same URL to
-                                // OAuthRedirectActivity the moment it has the response.
-                                served[boundPort] = Served(android.os.SystemClock.uptimeMillis(), req.state)
-                                socket.getOutputStream().write(response.toByteArray())
-                                socket.close()
-                                releaseKeepAlive("callback", token)
-                                if (finish()) onCode(req.code, req.state)
-                                stop()
-                                return@Thread
-                            }
-                            is CallbackRequest.Error -> {
-                                // [T-oauth-callback-double-resume] A denied / failed
-                                // sign-in ends the flow now, with the provider's
-                                // reason, instead of waiting for a code that is
-                                // never coming.
-                                Log.w(TAG, "Callback error: ${req.error.error} description=${req.error.description != null}")
-                                served[boundPort] = Served(android.os.SystemClock.uptimeMillis(), null)
-                                socket.getOutputStream().write(
-                                    errorPage(req.error.error, com.openminis.app.BuildConfig.APPLICATION_ID).toByteArray(Charsets.UTF_8),
-                                )
-                                socket.close()
-                                releaseKeepAlive("error-callback", token)
-                                if (finish()) onError(req.error)
-                                stop()
-                                return@Thread
-                            }
-                            CallbackRequest.Other -> {
-                                // Neither a code nor an error (favicon, a probe):
-                                // not the redirect, so keep waiting for it.
-                                socket.getOutputStream().write(
-                                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(),
-                                )
-                            }
-                        }
-                        socket.close()
+                        handle(client, token)
                     } catch (e: Exception) {
                         Log.w(TAG, "Error handling connection", e)
-                        try { socket.close() } catch (_: Exception) {}
+                        try { client.close() } catch (_: Exception) {}
                     }
                 }
             } catch (e: Exception) {
@@ -348,28 +302,134 @@ class OAuthCallbackServer(
                 releaseKeepAlive("server-exit", token)
             }
         }.apply { name = com.openminis.app.diagnostics.ThreadNames.of("oauth-cb") }.start() // GH #453: per-name thread counts
+        return true
     }
 
-    fun stop() {
-        releaseKeepAlive("stopped")
-        running = false
-        try { serverSocket?.close() } catch (_: Exception) {}
-        serverSocket = null
-        // Notify external callers (e.g. XAIOAuthManager) so they can
-        // cancel an in-flight suspendCancellableCoroutine instead of
-        // hanging until the next inbound connection / the 5-min
-        // OAuth wait timeout fires (T-xai-oauth-stop-resume).
-        // [T-oauth-callback-double-resume] Only when nothing has finished the
-        // flow yet: after a code or an error, this stop() is the flow's own
-        // cleanup, and a cancel then would resume the waiter a second time.
-        if (finish()) {
-            val cancel = onExternalCancel
-            onExternalCancel = null
-            try { cancel?.invoke() } catch (e: Exception) {
-                Log.w(TAG, "onExternalCancel threw: ${e.message}")
+    /** One connection. Returns true when the flow ended (code/error). */
+    private fun handle(socket: java.net.Socket, token: String): Boolean {
+        // A slow or silent local client must not park the single accept
+        // thread for the whole sign-in window.
+        socket.soTimeout = 5_000
+        val input = socket.getInputStream()
+        val requestLine = readLineLimited(input) ?: run { socket.close(); return false }
+        Log.d(TAG, "Request: ${OAuthLogRedaction.url(requestLine)}") // [T-android-oauth-log-redact]
+
+        // CORS preflight for providers (e.g. xAI) that OPTIONS /callback
+        // from their authorization page before redirecting the browser.
+        if (requestLine.startsWith("OPTIONS")) {
+            var origin: String? = null
+            var headers = 0
+            while (headers++ < 64) {
+                val h = readLineLimited(input) ?: break
+                if (h.isEmpty()) break
+                if (h.lowercase().startsWith("origin:")) {
+                    origin = h.substringAfter(":").trim()
+                }
+            }
+            val trustedHosts = listOf("auth.x.ai", "accounts.x.ai")
+            val allowOrigin = if (origin != null && trustedHosts.any { origin.contains(it) }) origin else "null"
+            val pre = "HTTP/1.1 204 No Content\r\n" +
+                "Access-Control-Allow-Origin: $allowOrigin\r\n" +
+                "Access-Control-Allow-Methods: GET, OPTIONS\r\n" +
+                "Access-Control-Allow-Headers: *\r\n" +
+                "Access-Control-Max-Age: 600\r\n" +
+                "Connection: close\r\n\r\n"
+            socket.getOutputStream().write(pre.toByteArray())
+            socket.close()
+            return false
+        }
+
+        when (val req = parseRequest(requestLine)) {
+            is CallbackRequest.Code -> {
+                if (!stateAccepted(req.state)) return rejectForged(socket)
+                val html = successPage(com.openminis.app.BuildConfig.APPLICATION_ID)
+                val response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${html.length}\r\nConnection: close\r\n\r\n$html"
+                // Before the write: the browser can hand the same URL to
+                // OAuthRedirectActivity the moment it has the response.
+                served[boundPort] = Served(android.os.SystemClock.uptimeMillis(), req.state)
+                socket.getOutputStream().write(response.toByteArray())
+                socket.close()
+                releaseKeepAlive("callback", token)
+                if (finish()) onCode(req.code, req.state)
+                stop()
+                return true
+            }
+            is CallbackRequest.Error -> {
+                if (!stateAccepted(req.state)) return rejectForged(socket)
+                Log.w(TAG, "Callback error: ${req.error.error} description=${req.error.description != null}")
+                served[boundPort] = Served(android.os.SystemClock.uptimeMillis(), req.state)
+                socket.getOutputStream().write(
+                    errorPage(req.error.error, com.openminis.app.BuildConfig.APPLICATION_ID).toByteArray(Charsets.UTF_8),
+                )
+                socket.close()
+                releaseKeepAlive("error-callback", token)
+                if (finish()) onError(req.error)
+                stop()
+                return true
+            }
+            CallbackRequest.Other -> {
+                socket.getOutputStream().write(
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(),
+                )
+                socket.close()
+                return false
             }
         }
     }
+
+    /** True when no state is expected, or [state] matches it exactly. */
+    private fun stateAccepted(state: String?): Boolean {
+        val expected = runCatching { expectedState() }.getOrNull() ?: return true
+        return state != null && state == expected
+    }
+
+    /** Forged/stale callback: 400, keep waiting for the real redirect. */
+    private fun rejectForged(socket: java.net.Socket): Boolean {
+        Log.w(TAG, "Callback with mismatched state ignored; still waiting")
+        runCatching {
+            socket.getOutputStream().write(
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(),
+            )
+        }
+        try { socket.close() } catch (_: Exception) {}
+        return false
+    }
+
+    /** Read one line, at most 8 KiB; null on EOF/timeout/overlong. */
+    private fun readLineLimited(input: java.io.InputStream): String? {
+        val buf = java.io.ByteArrayOutputStream()
+        while (buf.size() <= 8192) {
+            val b = input.read()
+            if (b < 0) return if (buf.size() == 0) null else buf.toString("UTF-8").trimEnd('\r')
+            if (b == '\n'.code) return buf.toString("UTF-8").trimEnd('\r')
+            buf.write(b)
+        }
+        return null
+    }
+
+    fun stop() {
+        val cancel: (() -> Unit)?
+        synchronized(lifecycle) {
+            releaseKeepAlive("stopped")
+            running = false
+            generation++
+            val socket = serverSocket
+            serverSocket = null
+            try { socket?.close() } catch (_: Exception) {}
+            // Only when nothing has finished the flow yet: after a code or
+            // an error, this stop() is the flow's own cleanup, and a cancel
+            // then would resume the waiter a second time.
+            cancel = if (finish()) {
+                val c = onExternalCancel
+                onExternalCancel = null
+                c
+            } else null
+        }
+        try { cancel?.invoke() } catch (e: Exception) {
+            Log.w(TAG, "onExternalCancel threw: ${e.message}")
+        }
+    }
+
 }
 
 /**

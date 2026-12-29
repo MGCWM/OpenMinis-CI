@@ -44,6 +44,7 @@ class ConfigOffloadHandler : NativeOffloadHandler {
         const val EXIT_TIMEOUT = 124
         const val EXIT_USER_REJECTED = 125
         const val EXIT_PERMISSION_DENIED = 126
+        const val MAX_READ_BYTES = 8 * 1024 * 1024
 
         const val HELP_TEXT =
             "minis-config - read or change Minis app settings (logged + revertable)\n" +
@@ -400,6 +401,21 @@ class ConfigOffloadHandler : NativeOffloadHandler {
     private fun readLinuxPath(linuxPath: String): String? {
         val hostFile: File = PRootKernel.resolveHostPath(linuxPath) ?: return null
         if (!hostFile.exists() || !hostFile.isFile) return null
-        return try { hostFile.readText() } catch (_: Throwable) { null }
+        // [audit2-C1] Bounded read (resolveHostPath already refuses escapes).
+        if (hostFile.length() > MAX_READ_BYTES) return null
+        return try {
+            hostFile.inputStream().use { input ->
+                val buf = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(8192)
+                var left = MAX_READ_BYTES + 1
+                while (left > 0) {
+                    val r = input.read(chunk, 0, minOf(chunk.size, left))
+                    if (r < 0) break
+                    buf.write(chunk, 0, r)
+                    left -= r
+                }
+                if (buf.size() > MAX_READ_BYTES) null else String(buf.toByteArray(), Charsets.UTF_8)
+            }
+        } catch (_: Throwable) { null }
     }
 }

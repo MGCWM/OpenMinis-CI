@@ -603,10 +603,21 @@ object NativeOffloadServer {
     /** Write [result]'s output to its reply file and send the response frame; returns the guest path. */
     private fun writeReply(output: DataOutputStream, pid: Int, result: NativeOffloadResult): String {
         val tmpDir = rootfsTmpDir ?: throw IllegalStateException("server not started")
+        // [audit2-C2] The reply name used to be predictable (pid-seq) in a
+        // guest-writable /tmp: a pre-planted symlink with that name made the
+        // host write handler output over any app-private file. Random name
+        // + CREATE_NEW (never follows a symlink) closes it.
+        if (java.nio.file.Files.isSymbolicLink(tmpDir.toPath())) tmpDir.delete()
         tmpDir.mkdirs()
         val seq = counter.incrementAndGet()
-        val tmpHost = File(tmpDir, "$REPLY_PREFIX$pid-$seq")
-        tmpHost.writeText(result.output)
+        val suffix = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+            .joinToString("") { "%02x".format(it) }
+        val tmpHost = File(tmpDir, "$REPLY_PREFIX$pid-$seq-$suffix")
+        java.nio.file.Files.newOutputStream(
+            tmpHost.toPath(),
+            java.nio.file.StandardOpenOption.CREATE_NEW,
+            java.nio.file.StandardOpenOption.WRITE,
+        ).use { it.write(result.output.toByteArray(Charsets.UTF_8)) }
         val tmpGuest = "/tmp/${tmpHost.name}"
 
         // [T-android-offload-tmp-leak] Bound growth WITHIN a long-running
