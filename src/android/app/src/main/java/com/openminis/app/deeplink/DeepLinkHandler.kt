@@ -101,6 +101,20 @@ sealed class DeepLinkAction {
 }
 
 object DeepLinkHandler {
+
+    /**
+     * Deep links are externally triggerable (exported + BROWSABLE), and
+     * TerminalScreen pre-fills initCommand via sendText, which normalizes
+     * LF to CR — a %0A in the link would execute the command with no
+     * review (security audit 2026-12-29). Strip CR/LF and every other C0
+     * control (Ctrl-C, ESC, …) except tab, so a deep link can only ever
+     * pre-fill one line for the user to inspect and run themselves.
+     * Internal callers (shell tool detail → terminal) don't pass through
+     * here and keep their multi-line prefill.
+     */
+    fun sanitizeInitCommand(raw: String?): String? =
+        raw?.filter { it == '\t' || (it.code >= 0x20 && it.code != 0x7F) }
+
     fun parse(uri: Uri?): DeepLinkAction {
         if (uri == null || uri.scheme != "minis") return DeepLinkAction.Unknown
         val host = uri.host ?: return DeepLinkAction.Unknown
@@ -113,7 +127,7 @@ object DeepLinkHandler {
                 else -> DeepLinkAction.Unknown
             }
             "open_terminal" -> DeepLinkAction.OpenTerminal(
-                initCommand = uri.getQueryParameter("init_command")
+                initCommand = sanitizeInitCommand(uri.getQueryParameter("init_command"))
             )
             // Quick-actions surface (app-icon long-press). Path drives which
             // pending action ChatScreen consumes on first compose. Mirrors iOS

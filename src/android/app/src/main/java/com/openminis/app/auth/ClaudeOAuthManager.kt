@@ -175,7 +175,7 @@ class ClaudeOAuthManager(context: Context, instanceId: String) : OAuthManager(co
 
             // Step 2: Validate state (CSRF protection)
             val savedState = loadOAuthString("state")
-            if (state != null && state != savedState) {
+            if (savedState == null || state == null || state != savedState) {
                 throw Exception("OAuth state mismatch — possible CSRF attack")
             }
 

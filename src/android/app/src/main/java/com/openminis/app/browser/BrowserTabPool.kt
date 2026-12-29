@@ -695,12 +695,21 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             .apply { mkdirs() }
     }
 
-    /** name.ext → name-1.ext → name-2.ext … until unused. */
+    /**
+     * name.ext → name-1.ext → name-2.ext … until unused.
+     *
+     * [security audit 2026-12-29] The name can be page-controlled (blob
+     * filename, Content-Disposition): sanitize to a basename and verify
+     * the canonical path stays directly inside [dir], so "../" can never
+     * write outside the session workspace.
+     */
     private fun uniqueFile(dir: File, name: String): File {
-        var f = File(dir, name)
+        val safe = BridgeSecurity.sanitizeDownloadFilename(name)
+        var f = File(dir, safe)
+        if (!BridgeSecurity.isDirectChild(dir, f)) f = File(dir, "download")
         if (!f.exists()) return f
-        val base = name.substringBeforeLast('.', name)
-        val ext = name.substringAfterLast('.', "")
+        val base = f.name.substringBeforeLast('.', f.name)
+        val ext = f.name.substringAfterLast('.', "")
         var i = 1
         while (f.exists()) {
             f = File(dir, if (ext.isEmpty()) "$base-$i" else "$base-$i.$ext")
@@ -824,6 +833,7 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
     private fun wireDownloadHandlers(manager: BrowserUseManager) {
         manager.onDownloadStart = { url, ua, cd, mime, len -> startUrlDownload(url, ua, cd, mime, len) }
         manager.onBlobDownloadData = { data, name, mime -> saveBlobDownload(data, name, mime) }
+        manager.onBlobDownloadError = { message -> onDownloadEvent?.invoke(message) }
     }
 
     // -- Agent Execution --

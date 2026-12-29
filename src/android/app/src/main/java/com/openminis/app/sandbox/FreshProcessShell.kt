@@ -343,6 +343,10 @@ internal class FreshProcessShell(
         // than `export` lines written to a shared stdin — one more thing the
         // warm path had to do that this one does not.
         for ((k, v) in envVars) env[k] = v
+        // [audit-2026-12-29] After user variables, so neither can be preset:
+        // the session id the gate trusts is the one paired with this token.
+        env["MINIS_CHAT_SESSION_ID"] = sessionId
+        env[OffloadSessionTokens.ENV_TOKEN] = OffloadSessionTokens.tokenFor(sessionId)
         // [DOC-261106-05] After the user's variables: the manual stays read-only.
         MinisManual.applyReadOnlyEnv(env)
         // [FEAT-261121-06] Likewise last: the delete guard cannot be switched off from the guest's side.

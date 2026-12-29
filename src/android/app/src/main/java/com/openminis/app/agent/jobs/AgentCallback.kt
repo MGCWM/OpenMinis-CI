@@ -98,7 +98,7 @@ data class AgentCallback(
             if (!siblings.isNullOrEmpty()) lines += "<other_sub_agents>${escapeText(siblings)}</other_sub_agents>"
             val bodyTag = if (kind == Kind.FINISHED) "result" else "last_message"
             lines += "<$bodyTag>"
-            lines += body
+            lines += escapeBody(body, bodyTag)
             lines += "</$bodyTag>"
             if (!options.isNullOrEmpty()) lines += "<options>${escapeText(options)}</options>"
             lines += "</$TAG>"
@@ -160,7 +160,7 @@ data class AgentCallback(
                 agentName = attrs["agent"],
                 summary = element("summary", inner)?.let(::unescapeText),
                 siblings = element("other_sub_agents", inner)?.let(::unescapeText),
-                body = element(bodyTag, inner) ?: inner.trim(),
+                body = element(bodyTag, inner)?.let(::unescapeBody) ?: inner.trim(),
                 timeLeft = attrs["time_left"],
                 maxMinutes = attrs["max_minutes"]?.toIntOrNull(),
                 extensions = attrs["extensions"]?.toIntOrNull(),
@@ -190,6 +190,26 @@ data class AgentCallback(
             if (start > close) return null
             return s.substring(start, close).trim()
         }
+
+        /**
+         * Body is model-authored text shown to the parent model mostly
+         * verbatim, so escape only the envelope's own closing/opening
+         * sequences — enough that a body cannot terminate the result
+         * element early or forge a following <agent_callback>. Old
+         * (unescaped) messages still parse: element() takes the LAST
+         * closing tag, and unescapeBody only rewrites the exact
+         * sequences escapeBody produces.
+         */
+        private fun escapeBody(s: String, bodyTag: String): String =
+            s.replace("</$bodyTag>", "&lt;/$bodyTag&gt;")
+                .replace("</$TAG>", "&lt;/$TAG&gt;")
+                .replace("<$TAG", "&lt;$TAG")
+
+        private fun unescapeBody(s: String): String =
+            s.replace("&lt;/result&gt;", "</result>")
+                .replace("&lt;/last_message&gt;", "</last_message>")
+                .replace("&lt;/agent_callback&gt;", "</agent_callback>")
+                .replace("&lt;agent_callback", "<agent_callback")
 
         private fun escapeAttr(s: String): String =
             escapeText(s).replace("\"", "&quot;").replace("\n", " ")

@@ -495,7 +495,7 @@ class XAIOAuthManager(context: Context, instanceId: String) : OAuthManager(conte
                 loginCallbackServer = null
                 Log.i(TAG, "xAI callback received — code length: ${code.length}")
 
-                if (expectedState.isNotEmpty() && state != null && state != expectedState) {
+                if (expectedState.isEmpty() || state == null || state != expectedState) {
                     throw Exception("xAI OAuth state mismatch — possible CSRF, refusing to exchange")
                 }
 

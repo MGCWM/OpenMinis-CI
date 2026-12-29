@@ -41,6 +41,15 @@ data class NativeOffloadRequest(
      * to `OFFLOAD_GLOBAL_SESSION_ID` in that case.
      */
     val sessionId: String? = null,
+    /**
+     * [audit-2026-12-29] [sessionId] only when the request also carried the
+     * unguessable per-session token the host injected at shell spawn
+     * ([OffloadSessionTokens]); null otherwise. The env var alone is
+     * guest-writable (`MINIS_CHAT_SESSION_ID=x android-contacts ...`), so
+     * anything that scopes a permission grant/denial by session must use
+     * this, never the raw [sessionId]. Null lands in the global bucket.
+     */
+    val gateSessionId: String? = null,
 )
 
 data class NativeOffloadResult(
@@ -55,6 +64,52 @@ fun interface NativeOffloadHandler {
 /** [T-native-offload-peer-uid] Only this app's own uid may use the offload socket. */
 internal object PeerCheck {
     fun allowed(peerUid: Int, myUid: Int): Boolean = peerUid >= 0 && peerUid == myUid
+}
+
+/**
+ * [audit-2026-12-29] Per-session bearer tokens proving an offload request
+ * really comes from the shell the host spawned for that chat session.
+ *
+ * `MINIS_CHAT_SESSION_ID` travels in the guest environment, which the guest
+ * (and therefore the agent's shell commands) can rewrite at will: a random
+ * id dodged a session denial by re-prompting, and another session's id
+ * borrowed its "allow in this session" grant. At spawn the host also
+ * injects [ENV_TOKEN] — 256 random bits only that session's shell receives
+ * — and the server accepts the claimed session id for gate purposes only
+ * when the pair matches. A forged id, a forged token, or a token replayed
+ * under a different id all fall back to the global bucket. Tokens live for
+ * the process (shells do not outlive it) and are forgotten when the session
+ * is deleted.
+ */
+internal object OffloadSessionTokens {
+    const val ENV_TOKEN = "MINIS_OFFLOAD_SESSION_TOKEN"
+
+    private val tokens = ConcurrentHashMap<String, String>()
+    private val random = java.security.SecureRandom()
+
+    /** The token to inject into [sessionId]'s shell; stable within the process. */
+    fun tokenFor(sessionId: String): String = tokens.computeIfAbsent(sessionId) {
+        val bytes = ByteArray(32)
+        random.nextBytes(bytes)
+        android.util.Base64.encodeToString(
+            bytes,
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING,
+        )
+    }
+
+    /** True only when [token] is the one issued for [sessionId]. */
+    fun verify(sessionId: String?, token: String?): Boolean {
+        if (sessionId.isNullOrEmpty() || token.isNullOrEmpty()) return false
+        val issued = tokens[sessionId] ?: return false
+        return java.security.MessageDigest.isEqual(
+            issued.toByteArray(Charsets.UTF_8),
+            token.toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    fun forget(sessionId: String) {
+        tokens.remove(sessionId)
+    }
 }
 
 /** [T-offload-cloexec-api29] Os.fcntlInt is public SDK API from 30 (R) on. */
@@ -495,6 +550,8 @@ object NativeOffloadServer {
                         env = env,
                         cwd = cwd,
                         sessionId = env["MINIS_CHAT_SESSION_ID"]?.takeIf { it.isNotEmpty() },
+                        gateSessionId = env["MINIS_CHAT_SESSION_ID"]
+                            ?.takeIf { OffloadSessionTokens.verify(it, env[OffloadSessionTokens.ENV_TOKEN]) },
                     ))
                 } catch (e: Exception) {
                     Log.w(TAG, "handler '$name' threw: ${e.message}", e)

@@ -30,7 +30,7 @@ data class BrowserActionInput(
     /** Cookie-name / scroll_and_collect keyword filter. */
     val keywords: List<String>? = null,
     /** Fuzzy-match cookie names for get_cookies. */
-    val fuzzy: Boolean = false,
+    val fuzzy: Boolean = true,
     /** Item selector for scroll_and_collect (each matching element is captured). */
     val itemSelector: String? = null,
     /** Scroll iterations for scroll_and_collect. */
@@ -144,7 +144,9 @@ data class BrowserActionInput(
         viewportHeight?.let { o.put("viewport_height", it) }
         if (reset) o.put("reset", true)
         keywords?.let { o.put("keywords", JSONArray(it)) }
-        if (fuzzy) o.put("fuzzy", true)
+        // Always record: fuzzy now defaults true, so omitting false
+        // would flip an explicit exact-match on replay.
+        o.put("fuzzy", fuzzy)
         itemSelector?.let { o.put("item_selector", it) }
         scrollCount?.let { o.put("scroll_count", it) }
         timeoutMs?.let { o.put("timeout", it) }
@@ -232,11 +234,15 @@ data class BrowserActionInput(
                     viewportWidth = if (obj.has("viewport_width")) obj.optInt("viewport_width") else null,
                     viewportHeight = if (obj.has("viewport_height")) obj.optInt("viewport_height") else null,
                     reset = obj.optBoolean("reset", false),
+                    // Schema documents a space-separated string (array also
+                    // accepted); parsing only the array silently dropped
+                    // the filter and returned every cookie incl. HttpOnly.
                     keywords = obj.optJSONArray("keywords")?.let { arr ->
                         (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
                             .takeIf { it.isNotEmpty() }
-                    },
-                    fuzzy = obj.optBoolean("fuzzy", false),
+                    } ?: obj.optString("keywords").split(Regex("\\s+"))
+                        .filter { it.isNotBlank() }.takeIf { it.isNotEmpty() },
+                    fuzzy = obj.optBoolean("fuzzy", true),
                     itemSelector = obj.optString("item_selector").ifEmpty { null },
                     scrollCount = if (obj.has("scroll_count")) obj.optInt("scroll_count") else null,
                     timeoutMs = if (obj.has("timeout")) obj.optInt("timeout") else null,

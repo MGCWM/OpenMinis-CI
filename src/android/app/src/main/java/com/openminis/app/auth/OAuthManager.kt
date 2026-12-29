@@ -223,7 +223,9 @@ abstract class OAuthManager(
     /** Override to save state for later retrieval. */
     open fun generateAndSaveState(): String = generateState()
 
-    private var currentState: String? = null
+    // Protected: subclasses overriding buildAuthorizationUrl must record
+    // the state they sent so the callback check below can verify it.
+    protected var currentState: String? = null
     private var callbackServer: OAuthCallbackServer? = null
 
     open fun buildAuthorizationUrl(): String {
@@ -250,7 +252,7 @@ abstract class OAuthManager(
                 kotlinx.coroutines.GlobalScope.launch(Dispatchers.Main) { onComplete(false) }
             },
         ) { code, state ->
-            if (state != null && state != currentState) {
+            if (currentState == null || state == null || state != currentState) {
                 Log.w(TAG, "State mismatch")
                 onComplete(false)
                 return@OAuthCallbackServer

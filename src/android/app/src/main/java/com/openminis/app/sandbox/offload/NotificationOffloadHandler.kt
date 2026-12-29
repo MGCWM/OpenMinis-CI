@@ -74,6 +74,10 @@ class NotificationOffloadHandler(private val context: Context) : NativeOffloadHa
         if (args.hasFlag("h", "help")) {
             return NativeOffloadResult(0, HELP)
         }
+        // [audit-2026-12-29] Tri-state agent gate before any work: `list`
+        // reads every app's notification titles/bodies, and this handler
+        // never checked the permission the registry claimed to govern it.
+        OffloadGate.enforce("notification", "android-notification", args, request)?.let { return it }
 
         return try {
             when (val sub = args.positional.firstOrNull() ?: "list") {

@@ -63,6 +63,7 @@ class AntigravityOAuthManager(context: Context, instanceId: String) : OAuthManag
     override fun buildAuthorizationUrl(): String {
         val (_, challenge) = generateHexPKCE()
         val state = generateState()
+        currentState = state
         return "$authURL?" + listOf(
             "client_id=$clientId",
             "redirect_uri=${Uri.encode(redirectUri)}",

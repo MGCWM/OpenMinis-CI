@@ -231,7 +231,9 @@ class OAuthCallbackServer(
                 var bound = false
                 for (p in portsToTry) {
                     try {
-                        serverSocket = ServerSocket(p)
+                        // Loopback only: the redirect comes from this device's browser;
+                        // binding all interfaces let any LAN host race the callback.
+                        serverSocket = ServerSocket(p, 50, java.net.InetAddress.getByName("127.0.0.1"))
                         boundPort = p
                         bound = true
                         break

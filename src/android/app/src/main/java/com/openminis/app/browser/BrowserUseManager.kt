@@ -253,12 +253,16 @@ class BrowserUseManager(
         releaseDocumentStartArtifacts()
         navigationDeferred?.cancel()
         navigationDeferred = null
-        asyncJsDeferred?.cancel()
-        asyncJsDeferred = null
+        synchronized(asyncJsLock) {
+            asyncJsPending.values.forEach { it.cancel() }
+            asyncJsPending.clear()
+        }
+        synchronized(blobTokenLock) { pendingBlobTokens.clear() }
         onNewWindow = null
         onCloseWindow = null
         onDownloadStart = null
         onBlobDownloadData = null
+        onBlobDownloadError = null
         webView.stopLoading()
         (webView.parent as? android.view.ViewGroup)?.removeView(webView)
         webView.setDownloadListener(null)
@@ -648,6 +652,9 @@ class BrowserUseManager(
      */
     var onBlobDownloadData: ((data: ByteArray, filename: String, mimeType: String?) -> Unit)? = null
 
+    /** User-facing blob download failure (oversize, page read error). */
+    var onBlobDownloadError: ((message: String) -> Unit)? = null
+
     /** Deferred for awaiting navigation completion. */
     private var navigationDeferred: CompletableDeferred<Unit>? = null
 
@@ -664,19 +671,69 @@ class BrowserUseManager(
         File(webView.context.cacheDir, "browser_screenshots").also { it.mkdirs() }
     }
 
-    /** Deferred used by executeJS to receive results from async scripts via JS bridge. */
-    private var asyncJsDeferred: CompletableDeferred<String>? = null
+    /**
+     * In-flight async-JS calls keyed by a per-call random token (security
+     * audit 2026-12-29). The token is embedded in the wrapper script;
+     * the bridge only completes the deferred whose token matches, so a
+     * late resolve from a timed-out call — or any page script calling
+     * __minis__.resolve itself — cannot forge the current call's result.
+     */
+    private val asyncJsLock = Any()
+    private val asyncJsPending = mutableMapOf<String, CompletableDeferred<String>>()
+
+    private fun registerAsyncJs(deferred: CompletableDeferred<String>): String {
+        val token = java.util.UUID.randomUUID().toString()
+        synchronized(asyncJsLock) { asyncJsPending[token] = deferred }
+        return token
+    }
+
+    private fun unregisterAsyncJs(token: String) {
+        synchronized(asyncJsLock) { asyncJsPending.remove(token) }
+    }
+
+    private fun completeAsyncJs(token: String, result: String) {
+        val deferred = synchronized(asyncJsLock) { asyncJsPending.remove(token) }
+        if (deferred == null) {
+            Log.w(TAG, "async JS bridge: ignoring result with unknown/stale token")
+            return
+        }
+        deferred.complete(result)
+    }
+
+    /**
+     * One-time tokens for blob downloads we initiated (download listener →
+     * fetchBlobDownload, or a native data: URL). saveBlobDownload refuses
+     * calls without a live token, so an arbitrary page cannot write files
+     * into the session workspace unprompted. Tokens expire after 5 min.
+     */
+    private val blobTokenLock = Any()
+    private val pendingBlobTokens = mutableMapOf<String, Long>()
+
+    private fun issueBlobToken(): String {
+        val token = java.util.UUID.randomUUID().toString()
+        synchronized(blobTokenLock) {
+            val now = System.currentTimeMillis()
+            pendingBlobTokens.entries.removeAll { it.value < now }
+            pendingBlobTokens[token] = now + 5 * 60_000L
+        }
+        return token
+    }
+
+    private fun consumeBlobToken(token: String): Boolean = synchronized(blobTokenLock) {
+        val expiry = pendingBlobTokens.remove(token)
+        expiry != null && expiry >= System.currentTimeMillis()
+    }
 
     /** JavaScript interface for async script result callbacks. */
     private val jsBridge = object {
         @JavascriptInterface
-        fun resolve(result: String) {
-            asyncJsDeferred?.complete(result)
+        fun resolve(token: String, result: String) {
+            completeAsyncJs(token, result)
         }
 
         @JavascriptInterface
-        fun reject(error: String) {
-            asyncJsDeferred?.complete("{\"error\":${JSONObject.quote(error)}}")
+        fun reject(token: String, error: String) {
+            completeAsyncJs(token, "{\"error\":${JSONObject.quote(error)}}")
         }
 
         /**
@@ -685,7 +742,11 @@ class BrowserUseManager(
          * I/O downstream is fine, but don't touch the WebView from here.
          */
         @JavascriptInterface
-        fun saveBlobDownload(dataUrl: String, filename: String) {
+        fun saveBlobDownload(dataUrl: String, filename: String, token: String) {
+            if (!consumeBlobToken(token)) {
+                Log.w(TAG, "blob download: rejected call without a live one-time token")
+                return
+            }
             val comma = dataUrl.indexOf(',')
             if (comma < 0 || !dataUrl.startsWith("data:")) {
                 Log.w(TAG, "blob download: malformed data URL (len=${dataUrl.length})")
@@ -693,6 +754,14 @@ class BrowserUseManager(
             }
             val header = dataUrl.substring(5, comma)
             val mime = header.substringBefore(';').ifEmpty { null }
+            // Reject before decoding: the estimate needs only the length.
+            if (BridgeSecurity.exceedsBlobLimit(dataUrl.length - comma - 1, header.endsWith(";base64"))) {
+                Log.w(TAG, "blob download: payload exceeds ${BridgeSecurity.MAX_BLOB_BYTES} byte limit")
+                onBlobDownloadError?.invoke(
+                    "Download failed: file exceeds the ${BridgeSecurity.MAX_BLOB_BYTES / (1024 * 1024)} MB blob download limit"
+                )
+                return
+            }
             val bytes = try {
                 if (header.endsWith(";base64")) {
                     android.util.Base64.decode(dataUrl.substring(comma + 1), android.util.Base64.DEFAULT)
@@ -705,13 +774,22 @@ class BrowserUseManager(
                 Log.w(TAG, "blob download: payload decode failed: ${t.message}")
                 return
             }
+            if (bytes.size > BridgeSecurity.MAX_BLOB_BYTES) {
+                Log.w(TAG, "blob download: decoded ${bytes.size} bytes exceeds limit")
+                onBlobDownloadError?.invoke(
+                    "Download failed: file exceeds the ${BridgeSecurity.MAX_BLOB_BYTES / (1024 * 1024)} MB blob download limit"
+                )
+                return
+            }
             Log.i(TAG, "blob download decoded: $filename (${bytes.size} bytes, mime=$mime)")
             onBlobDownloadData?.invoke(bytes, filename, mime)
         }
 
         @JavascriptInterface
-        fun blobDownloadError(error: String) {
+        fun blobDownloadError(error: String, token: String) {
+            consumeBlobToken(token)
             Log.w(TAG, "blob download failed in page JS: $error")
+            onBlobDownloadError?.invoke("Download failed: $error")
         }
     }
 
@@ -735,7 +813,7 @@ class BrowserUseManager(
                 // (java.net.URL can't fetch them in the pool's downloader).
                 url.startsWith("data:") -> {
                     val name = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype)
-                    jsBridge.saveBlobDownload(url, name)
+                    jsBridge.saveBlobDownload(url, name, issueBlobToken())
                 }
                 else -> onDownloadStart?.invoke(url, userAgent, contentDisposition, mimetype, contentLength)
             }
@@ -767,6 +845,7 @@ class BrowserUseManager(
      */
     private fun fetchBlobDownload(blobUrl: String, contentDisposition: String?, mimeType: String?) {
         val guessedName = android.webkit.URLUtil.guessFileName(blobUrl, contentDisposition, mimeType)
+        val token = issueBlobToken()
         val js = """
             (function() {
                 fetch(${JSONObject.quote(blobUrl)})
@@ -774,12 +853,12 @@ class BrowserUseManager(
                     .then(function(blob) {
                         var reader = new FileReader();
                         reader.onloadend = function() {
-                            __minis__.saveBlobDownload(reader.result, ${JSONObject.quote(guessedName)});
+                            __minis__.saveBlobDownload(reader.result, ${JSONObject.quote(guessedName)}, ${JSONObject.quote(token)});
                         };
-                        reader.onerror = function() { __minis__.blobDownloadError('FileReader error'); };
+                        reader.onerror = function() { __minis__.blobDownloadError('FileReader error', ${JSONObject.quote(token)}); };
                         reader.readAsDataURL(blob);
                     })
-                    .catch(function(e) { __minis__.blobDownloadError(String(e)); });
+                    .catch(function(e) { __minis__.blobDownloadError(String(e), ${JSONObject.quote(token)}); });
             })();
         """.trimIndent()
         webView.post { webView.evaluateJavascript(js, null) }
@@ -3416,23 +3495,23 @@ class BrowserUseManager(
         // Wrap in an async IIFE so `await` works in user scripts.
         // Android WebView doesn't resolve Promises from evaluateJavascript,
         // so we use a JS bridge callback (__minis__.resolve / __minis__.reject).
+        val deferred = CompletableDeferred<String>()
+        val token = registerAsyncJs(deferred)
         return try {
-            val deferred = CompletableDeferred<String>()
-            asyncJsDeferred = deferred
             val wrapped = """
                 (async function(){
                     try {
                         var __r__ = (async function(){ $script })();
                         var __v__ = await __r__;
                         if (__v__ === undefined || __v__ === null) {
-                            __minis__.resolve(String(__v__));
+                            __minis__.resolve(${JSONObject.quote(token)}, String(__v__));
                         } else if (typeof __v__ === 'object') {
-                            __minis__.resolve(JSON.stringify(__v__));
+                            __minis__.resolve(${JSONObject.quote(token)}, JSON.stringify(__v__));
                         } else {
-                            __minis__.resolve(String(__v__));
+                            __minis__.resolve(${JSONObject.quote(token)}, String(__v__));
                         }
                     } catch(e) {
-                        __minis__.reject(${BrowserUseJS.SCRIPT_THREW_JS});
+                        __minis__.reject(${JSONObject.quote(token)}, ${BrowserUseJS.SCRIPT_THREW_JS});
                     }
                 })();
             """.trimIndent()
@@ -3447,7 +3526,6 @@ class BrowserUseManager(
             }
             val raw = withTimeoutOrNull(budgetMs) { deferred.await() }
                 ?: run {
-                    asyncJsDeferred = null
                     val urlAfter = _currentURL.value
                     val navigated = urlBefore.isNotEmpty() && urlAfter.isNotEmpty() && urlBefore != urlAfter
                     val rs = try {
@@ -3472,7 +3550,6 @@ class BrowserUseManager(
                     }
                     return BrowserActionResult.error(hint)
                 }
-            asyncJsDeferred = null
             if (raw == EXECUTE_JS_DID_NOT_PARSE) {
                 val detail = try {
                     evaluateJavascriptValue(BrowserUseJS.syntaxCheck(script))
@@ -3492,8 +3569,9 @@ class BrowserUseManager(
                 BrowserActionResult(text = raw)
             }
         } catch (e: Exception) {
-            asyncJsDeferred = null
             BrowserActionResult.error("JavaScript error: ${e.message}")
+        } finally {
+            unregisterAsyncJs(token)
         }
     }
 
@@ -3579,28 +3657,31 @@ class BrowserUseManager(
      */
     private suspend fun awaitPromiseJs(js: String): String? {
         val deferred = CompletableDeferred<String>()
-        asyncJsDeferred = deferred
+        val token = registerAsyncJs(deferred)
         val wrapped = """
             (async function(){
                 try {
                     var __v__ = await ($js);
                     if (__v__ === undefined || __v__ === null) {
-                        __minis__.resolve('null');
+                        __minis__.resolve(${JSONObject.quote(token)}, 'null');
                     } else if (typeof __v__ === 'object') {
-                        __minis__.resolve(JSON.stringify(__v__));
+                        __minis__.resolve(${JSONObject.quote(token)}, JSON.stringify(__v__));
                     } else {
-                        __minis__.resolve(String(__v__));
+                        __minis__.resolve(${JSONObject.quote(token)}, String(__v__));
                     }
                 } catch(e) {
-                    __minis__.reject(e && e.message ? e.message : String(e));
+                    __minis__.reject(${JSONObject.quote(token)}, e && e.message ? e.message : String(e));
                 }
             })();
         """.trimIndent()
         withContext(Dispatchers.Main) {
             webView.evaluateJavascript(wrapped, null)
         }
-        val raw = withTimeoutOrNull(60_000L) { deferred.await() }
-        asyncJsDeferred = null
+        val raw = try {
+            withTimeoutOrNull(60_000L) { deferred.await() }
+        } finally {
+            unregisterAsyncJs(token)
+        }
         return raw
     }
 
@@ -4250,8 +4331,9 @@ class BrowserUseManager(
      * Android exposes cookies as a single `Cookie` header string via
      * [CookieManager]; we split on `;` and match each `name=value` pair.
      *
-     * `fuzzy=false` (default): exact name match (case-insensitive).
-     * `fuzzy=true`: substring match within the cookie name.
+     * `fuzzy=true` (default): ALL keywords appear in the cookie name
+     * (case-insensitive), as the tool schema documents.
+     * `fuzzy=false`: cookie name exactly equals any keyword.
      */
     private fun getCookies(keywords: List<String>?, fuzzy: Boolean): BrowserActionResult {
         val url = _currentURL.value.takeIf { it.isNotEmpty() }
@@ -4270,10 +4352,8 @@ class BrowserUseManager(
                 if (eq <= 0) null else it.substring(0, eq).trim() to it.substring(eq + 1).trim()
             }
         val filtered = if (keywords.isNullOrEmpty()) pairs else pairs.filter { (name, _) ->
-            keywords.any { kw ->
-                if (fuzzy) name.contains(kw, ignoreCase = true)
-                else name.equals(kw, ignoreCase = true)
-            }
+            if (fuzzy) keywords.all { kw -> name.contains(kw, ignoreCase = true) }
+            else keywords.any { kw -> name.equals(kw, ignoreCase = true) }
         }
         // [T-android-browser-cookies-export-2026-10] The tool description has
         // always promised a shell-usable export; it is actually written now.

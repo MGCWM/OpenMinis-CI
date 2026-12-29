@@ -115,6 +115,7 @@ object SessionDeleter {
             // tools. Nothing else ever removed them, so they lived until the
             // process died.
             com.openminis.app.offload.OffloadPermissionManager.clearSessionGrants(id)
+            com.openminis.app.sandbox.OffloadSessionTokens.forget(id)
         }
         if (announce && SessionDeletionEvents.announces(reason)) SessionDeletionEvents.markDeleted(ids)
         AppLogger.info(

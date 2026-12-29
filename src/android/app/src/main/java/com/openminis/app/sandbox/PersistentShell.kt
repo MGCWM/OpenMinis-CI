@@ -304,6 +304,11 @@ class PersistentShell(
         for ((key, value) in PRootKernel.customEnvironment) {
             env[key] = value
         }
+        // [audit-2026-12-29] After custom environment, so neither can be
+        // preset: the session id the gate trusts is the one paired with
+        // this token (see OffloadSessionTokens).
+        env["MINIS_CHAT_SESSION_ID"] = sessionId
+        env[OffloadSessionTokens.ENV_TOKEN] = OffloadSessionTokens.tokenFor(sessionId)
         // [T-net-android-phase3] Settings > Network "Shell" route: proxy
         // variables for the local entry (empty = direct, unchanged). Before
         // the caller's / user's own variables, which may override them.

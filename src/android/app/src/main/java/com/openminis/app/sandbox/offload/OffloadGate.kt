@@ -24,12 +24,15 @@ import org.json.JSONObject
  *   * Every handler shares the same prompt-and-cache flow, so the
  *     boilerplate lives here rather than 5+ copy-pastes.
  *
- * Session scope: T340 — prefer the chat session id forwarded by the
- * agent shell via the `MINIS_CHAT_SESSION_ID` env var (surfaced as
- * [NativeOffloadRequest.sessionId]). Falls back to
- * `OFFLOAD_GLOBAL_SESSION_ID` when the offload runs outside a chat
- * (e.g. interactive terminal). This keeps "Allow in this session"
- * grants from leaking across chat sessions.
+ * Session scope: T340 — the chat session id forwarded by the agent
+ * shell via the `MINIS_CHAT_SESSION_ID` env var, but only the
+ * token-verified form ([NativeOffloadRequest.gateSessionId]): the raw
+ * env var is guest-writable, so trusting it let a command dodge a
+ * session denial with a random id or borrow another session's grant.
+ * Falls back to `OFFLOAD_GLOBAL_SESSION_ID` when the offload runs
+ * outside a chat (e.g. interactive terminal) or the pair does not
+ * verify. This keeps "Allow in this session" grants from leaking
+ * across chat sessions.
  */
 internal object OffloadGate {
     /**
@@ -47,7 +50,7 @@ internal object OffloadGate {
 
     /** Overload that pulls the chat session id straight off the request. */
     fun allow(toolName: String, displayName: String, request: NativeOffloadRequest): Boolean =
-        allow(toolName, displayName, request.sessionId)
+        allow(toolName, displayName, request.gateSessionId)
 
     /**
      * [FEAT-261111-01] [allow] with the reason, for handlers that put it in
@@ -61,7 +64,7 @@ internal object OffloadGate {
         OffloadPermissionManager.checkPermissionDetailed(
             toolName,
             displayName,
-            request.sessionId ?: OffloadPermissionManager.OFFLOAD_GLOBAL_SESSION_ID,
+            request.gateSessionId ?: OffloadPermissionManager.OFFLOAD_GLOBAL_SESSION_ID,
         )
     }
 
@@ -76,7 +79,7 @@ internal object OffloadGate {
         args: OffloadArgs,
         request: NativeOffloadRequest? = null,
     ): NativeOffloadResult? {
-        if (allow(toolName, displayName, request?.sessionId)) return null
+        if (allow(toolName, displayName, request?.gateSessionId)) return null
         val body = JSONObject()
             .put("error", "permission_denied")
             .put("message",

@@ -73,14 +73,21 @@ object OffloadPermissionManager {
         ToolPermissionInfo("clipboard", "Clipboard", PermissionCategory.PRIVACY, PermissionLevel.BYPASS),
         ToolPermissionInfo("contacts", "Contacts", PermissionCategory.PRIVACY, PermissionLevel.BYPASS),
         ToolPermissionInfo("photos", "Photos", PermissionCategory.PRIVACY, PermissionLevel.BYPASS),
+        // [audit-2026-12-29] Notification list reads every app's titles and
+        // bodies; speech transcribe opens the microphone. Both are personal
+        // data, so they sit with the other privacy tools and show in
+        // Settings. Default stays BYPASS like the rest of this section:
+        // gating them must not suddenly refuse existing use — the user can
+        // now downgrade them to ASK_ONCE / NOT_ALLOWED, which previously
+        // was impossible (hidden, and the handlers never checked).
+        ToolPermissionInfo("notification", "Notifications", PermissionCategory.PRIVACY, PermissionLevel.BYPASS),
+        ToolPermissionInfo("speech_recognition", "Speech Recognition", PermissionCategory.PRIVACY, PermissionLevel.BYPASS),
         // Media — no personal data, hidden from Settings.
         ToolPermissionInfo("speak", "Text-to-Speech", PermissionCategory.MEDIA, PermissionLevel.BYPASS, showInSettings = false),
         ToolPermissionInfo("media_player", "Media Player", PermissionCategory.MEDIA, PermissionLevel.BYPASS, showInSettings = false),
-        ToolPermissionInfo("speech_recognition", "Speech Recognition", PermissionCategory.MEDIA, PermissionLevel.BYPASS, showInSettings = false),
         // System — no personal data, hidden from Settings.
         ToolPermissionInfo("alarm", "Alarms & Timers", PermissionCategory.SYSTEM, PermissionLevel.BYPASS, showInSettings = false),
         ToolPermissionInfo("weather", "Weather", PermissionCategory.SYSTEM, PermissionLevel.BYPASS, showInSettings = false),
-        ToolPermissionInfo("notification", "Notifications", PermissionCategory.SYSTEM, PermissionLevel.BYPASS, showInSettings = false),
         ToolPermissionInfo("device_info", "Device Info", PermissionCategory.SYSTEM, PermissionLevel.BYPASS, showInSettings = false),
         // T330: integrations — opt-in by default. These tools can drive
         // other apps and read on-screen content, so the safer posture is
@@ -456,7 +463,9 @@ object OffloadPermissionManager {
         val info = toolRegistry.find { it.toolName == toolName }
             ?: return PermissionLevel.BYPASS // Unknown tools are bypassed
 
-        val stored = prefs.getString("level_$toolName", null)
+        // [audit-2026-12-29] Before init (unit tests driving a handler
+        // directly) there is no stored level; the default applies.
+        val stored = if (::prefs.isInitialized) prefs.getString("level_$toolName", null) else null
         return if (stored != null) {
             try { PermissionLevel.valueOf(stored) } catch (_: Exception) { info.defaultLevel }
         } else {

@@ -144,7 +144,7 @@ class OpenAIOAuthManager(context: Context, instanceId: String) : OAuthManager(co
                 "callback received: codeLen=${code.length} state=${OAuthLogRedaction.secret(state)} expected=${OAuthLogRedaction.secret(expectedState)} match=$stateMatches",
             )
             if (!stateMatches) {
-                AppLogger.warning(TAG, "state mismatch — proceeding anyway to mirror prior behaviour")
+                throw Exception("OpenAI OAuth state mismatch — possible CSRF, refusing to exchange")
             }
 
             // Step 2: Exchange code for tokens (JSON body, matching iOS CodexOAuthManager)

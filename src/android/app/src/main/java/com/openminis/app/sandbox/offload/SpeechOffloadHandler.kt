@@ -66,6 +66,10 @@ class SpeechOffloadHandler internal constructor(
         if (args.hasFlag("h", "help") || args.positional.isEmpty()) {
             return NativeOffloadResult(if (args.positional.isEmpty()) SpeechCli.EXIT_INVALID_ARGS else 0, HELP)
         }
+        // [audit-2026-12-29] Tri-state agent gate before any work:
+        // `transcribe` opens the microphone, and this handler never
+        // checked the permission the registry claimed to govern it.
+        OffloadGate.enforce("speech_recognition", "android-speech", args, request)?.let { return it }
 
         return try {
             when (val sub = args.positional[0]) {
