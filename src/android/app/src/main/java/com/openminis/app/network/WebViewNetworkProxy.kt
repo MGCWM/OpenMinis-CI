@@ -295,7 +295,15 @@ object WebViewNetworkProxy {
         // password (public page -> local service subresource).
         val ep = applied ?: return false
         val port = ep.substringAfterLast(':')
-        if (host != ep && host != "localhost:$port") return false
+        // [fix60] WebView 138 reports the proxy challenge host WITHOUT
+        // the port ("127.0.0.1"): requiring host:port rejected every
+        // auth and broke all WebView egress (ERR_TUNNEL_CONNECTION_FAILED,
+        // device report 2026-12-29). Bare loopback is accepted; the
+        // loopback-page guard below still blocks local-page forgery.
+        if (host != ep && host != "localhost:$port" && host != "127.0.0.1" && host != "localhost") {
+            AppLogger.info(TAG, "[Net][Browser] proxy auth challenge from unexpected host=$host (applied=$ep); refusing")
+            return false
+        }
         // Loopback pages bypass the proxy, so a challenge while one is shown
         // comes from a local server, not the entry: never hand it the password.
         val pageHost = pageUrl?.let { runCatching { android.net.Uri.parse(it).host }.getOrNull() }

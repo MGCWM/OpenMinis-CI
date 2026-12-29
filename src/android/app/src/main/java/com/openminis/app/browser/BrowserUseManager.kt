@@ -920,7 +920,12 @@ class BrowserUseManager(
                     .catch(function(e) { __minis__.blobDownloadError(String(e), ${JSONObject.quote(token)}); });
             })();
         """.trimIndent()
-        webView.post { webView.evaluateJavascript(js, null) }
+        // [fix60] Direct evaluate: the download listener runs on the UI
+        // thread, and webView.post on a detached agent tab queues until
+        // attach — the blob read then never happens (device report
+        // 2026-12-29: onDownloadStart logged, no file, no error).
+        Log.i(TAG, "blob download: reading $guessedName via page JS")
+        webView.evaluateJavascript(js, null)
     }
 
     /**
