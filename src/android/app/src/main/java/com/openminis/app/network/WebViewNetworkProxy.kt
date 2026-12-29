@@ -58,8 +58,27 @@ object WebViewNetworkProxy {
         // runtime happened to hold at the moment the borrow ends (which could
         // be a route the user already changed away from).
         if (googleAuthBorrow) {
-            pendingAfterBorrow = snapshot
-            return
+            // [audit-19] A publish that invalidates the borrowed endpoint
+            // (Restore Direct / forceDirect, entry down or restarted on a
+            // new port/password, borrowed scope re-routed Direct) must not
+            // sit in pending while the WebView keeps dialing a dead port:
+            // re-borrow from the new snapshot, or force-end the borrow and
+            // apply the snapshot now.
+            if (borrowStillValid(snapshot)) {
+                pendingAfterBorrow = snapshot
+                return
+            }
+            if (installBorrow(snapshot)) {
+                pendingAfterBorrow = snapshot
+                AppLogger.info(TAG, "[Net][Browser] Google auth borrow re-armed on new endpoint")
+                return
+            }
+            AppLogger.info(TAG, "[Net][Browser] Google auth borrow target gone; ending borrow and applying route")
+            googleAuthBorrow = false
+            borrowedTag = null
+            googleAuthOwners.clear()
+            pendingAfterBorrow = null
+            // fall through: apply this snapshot as the route
         }
         pendingAfterBorrow = null
         val ep = snapshot.endpoint(NetworkScope.BROWSER.tag)
@@ -124,6 +143,11 @@ object WebViewNetworkProxy {
      * non-borrower called end and did not count the first borrower at all. */
     private val googleAuthOwners = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
 
+    /** [audit-19] Scope tag the active borrow's endpoint came from, so a
+     * publish can tell whether that endpoint still exists unchanged. */
+    @Volatile
+    private var borrowedTag: String? = null
+
     /** [fix27] The most recent snapshot a publish delivered while a borrow was
      * active; endGoogleAuthOverride applies this instead of re-reading the
      * runtime, so a route change mid-login is not lost. */
@@ -131,10 +155,42 @@ object WebViewNetworkProxy {
     private var pendingAfterBorrow: NetworkRuntime.Snapshot? = null
 
     fun beginGoogleAuthOverride(owner: Int) {
-        if (!googleAuthOwners.add(owner)) return  // already held by this owner
-        resetAuthAttempts()                       // [fix31] fresh budget per login
-        if (googleAuthBorrow) return              // someone else holds it; we joined the set
-        val snap = NetworkRuntime.snapshot
+        if (owner in googleAuthOwners) return  // already held by this owner
+        if (googleAuthBorrow) {
+            // Someone else holds it; join the owner set (the borrow is
+            // already installed, so joining cannot fail).
+            googleAuthOwners.add(owner)
+            return
+        }
+        // [audit-17] The owner joins the set only AFTER the borrow is
+        // actually installed. The old code added first, so a failed begin
+        // (no borrowable scope / unsupported / setProxyOverride threw)
+        // left the owner in the set forever: that owner could never retry
+        // ("already held") and its phantom hold blocked every other
+        // owner's end from releasing the override.
+        if (installBorrow(NetworkRuntime.snapshot)) {
+            googleAuthOwners.add(owner)
+            resetAuthAttempts()  // [fix31] fresh budget per login
+        }
+    }
+
+    /** Whether the installed borrow's endpoint survives [snapshot] as-is:
+     * same scope still non-Direct with the same http port and password. */
+    private fun borrowStillValid(snapshot: NetworkRuntime.Snapshot): Boolean {
+        val tag = borrowedTag ?: return false
+        if (snapshot.route(tag) == NetworkRoute.Direct) return false
+        val ep = snapshot.endpoint(tag) ?: return false
+        val hp = ep.httpPort ?: return false
+        return "127.0.0.1:$hp" == applied && credentials == (ep.tag to ep.password)
+    }
+
+    /**
+     * Install (or re-install) the borrow override from [snapshot]. Returns
+     * true only when the override is in place and [googleAuthBorrow] is
+     * set; on any failure nothing is marked held.
+     */
+    private fun installBorrow(snapshot: NetworkRuntime.Snapshot): Boolean {
+        val snap = snapshot
         // [fix28] The endpoint() call does NOT mean "this scope leaves through
         // an upstream": when Tailscale is enabled even a Direct-routed scope
         // gets an endpoint (so tailnet destinations can be split off), and
@@ -151,28 +207,23 @@ object WebViewNetworkProxy {
             ?: borrowable.firstOrNull()?.let { snap.endpoint(it.tag) }
         if (ep == null || ep.httpPort == null) {
             AppLogger.info(TAG, "[Net][Browser] Google auth borrow: no non-Direct routed scope; staying direct")
-            return
+            return false
         }
         val want = "127.0.0.1:${ep.httpPort}"
-        // [fix27] Mark borrow only after every early-return / failure path is
-        // behind us. The previous code set googleAuthBorrow=true before the
-        // isSupported() check and the ProxyController call, so a throw or an
-        // unsupported provider left the flag set forever — apply() would
-        // short-circuit on every subsequent runtime publish and the browser
-        // could never be re-routed again.
         if (want == applied) {
             // Same endpoint is already installed — but the 407 username is
             // the routing tag, so it must match the scope we just borrowed
             // from even when the address did not change.
             credentials = ep.tag to ep.password
+            borrowedTag = ep.tag
             googleAuthBorrow = true
-            return
+            return true
         }
         if (!isSupported()) {
             AppLogger.warning(TAG, "[Net][Browser] PROXY_OVERRIDE unsupported; Google auth stays direct")
-            return
+            return false
         }
-        try {
+        return try {
             val config = ProxyConfig.Builder()
                 .addProxyRule("http://$want")
                 .addBypassRule("localhost")
@@ -182,12 +233,13 @@ object WebViewNetworkProxy {
             ProxyController.getInstance().setProxyOverride(config, direct) {}
             applied = want
             credentials = ep.tag to ep.password
+            borrowedTag = ep.tag
             googleAuthBorrow = true
             AppLogger.info(TAG, "[Net][Browser] Google auth borrow: WebView -> local entry $want (tag=${ep.tag})")
+            true
         } catch (t: Throwable) {
-            // [fix27] borrow flag stays false; the previous override (if any)
-            // is whatever the route wanted, nothing to roll back here.
             AppLogger.error(TAG, "[Net][Browser] Google auth borrow failed: ${t.javaClass.simpleName}: ${t.message}")
+            false
         }
     }
 
@@ -195,6 +247,7 @@ object WebViewNetworkProxy {
         if (!googleAuthOwners.remove(owner)) return  // this owner never held it
         if (googleAuthOwners.isNotEmpty()) return    // others still borrowing
         googleAuthBorrow = false
+        borrowedTag = null
         AppLogger.info(TAG, "[Net][Browser] Google auth borrow ended; restoring route")
         // [fix27] Prefer the latest snapshot a publish delivered mid-borrow;
         // fall back to the live runtime snapshot otherwise.

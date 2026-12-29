@@ -251,8 +251,14 @@ class BrowserUseManager(
         WebViewNetworkProxy.endGoogleAuthOverride(borrowToken)
         // [fix24-W3] Drop every document-start handle this tab registered.
         releaseDocumentStartArtifacts()
-        navigationDeferred?.cancel()
-        navigationDeferred = null
+        // [audit-25] Cancel every navigation waiter, not just the latest:
+        // a superseded wait must not hang to its budget after teardown.
+        navigationWaiters.forEach { it.cancel() }
+        navigationWaiters.clear()
+        // Answer a parked file chooser so the page/renderer is not left
+        // waiting on a callback nobody will ever invoke.
+        pendingFileChooser?.onReceiveValue(null)
+        pendingFileChooser = null
         synchronized(asyncJsLock) {
             asyncJsPending.values.forEach { it.cancel() }
             asyncJsPending.clear()
@@ -260,6 +266,8 @@ class BrowserUseManager(
         synchronized(blobTokenLock) { pendingBlobTokens.clear() }
         onNewWindow = null
         onCloseWindow = null
+        onPageChanged = null
+        onNewTabRequest = null
         onDownloadStart = null
         onBlobDownloadData = null
         onBlobDownloadError = null
@@ -655,8 +663,31 @@ class BrowserUseManager(
     /** User-facing blob download failure (oversize, page read error). */
     var onBlobDownloadError: ((message: String) -> Unit)? = null
 
-    /** Deferred for awaiting navigation completion. */
-    private var navigationDeferred: CompletableDeferred<Unit>? = null
+    /**
+     * [audit-26] Waiters for navigation completion. Was a single slot:
+     * reloadAndWait/loadBlankPage overwrote it without completing the
+     * previous wait, whose timeout then no-opped on the identity check
+     * and hung to the action budget. Now every wait registers here; the
+     * next page-finish/error completes all of them (a superseding load
+     * is the load that finishes), and each wait's own timeout removes
+     * and completes only itself. Main thread only: registration, page
+     * callbacks, timers and dispose all run there.
+     */
+    private val navigationWaiters = mutableSetOf<CompletableDeferred<Unit>>()
+
+    private fun completeNavigationWaiters() {
+        if (navigationWaiters.isEmpty()) return
+        val waiters = navigationWaiters.toList()
+        navigationWaiters.clear()
+        waiters.forEach { it.complete(Unit) }
+    }
+
+    /** Timeout path: end this wait unconditionally; true if it was the last. */
+    private fun expireNavigationWaiter(deferred: CompletableDeferred<Unit>): Boolean {
+        navigationWaiters.remove(deferred)
+        deferred.complete(Unit)
+        return navigationWaiters.isEmpty()
+    }
 
     /**
      * [FIX-261114-23] The navigation `navigate()` is waiting for has reached
@@ -1046,6 +1077,14 @@ class BrowserUseManager(
                     WebViewNetworkProxy.endGoogleAuthOverride(borrowToken)
                     // [fix38] No UA restore here either — the swap it used
                     // to undo no longer exists (DECISIONS D9).
+                } else {
+                    // [audit-20] Landing ON an auth page must also arm the
+                    // borrow: back/forward, reload, POST and server-302
+                    // arrivals never pass shouldOverrideUrlLoading, so
+                    // after an end on a non-auth page they dialed direct
+                    // and died on blocked networks. begin is idempotent;
+                    // no UA write here (D9).
+                    WebViewNetworkProxy.beginGoogleAuthOverride(borrowToken)
                 }
                 // [fix33→fix38] NOTE: no UA change on the auth path at all
                 // any more. fix32 swapped the UA inside onPageStarted and
@@ -1101,8 +1140,7 @@ class BrowserUseManager(
                 }, 2_600)
                 _canGoBack.value = view.canGoBack()
                 _canGoForward.value = view.canGoForward()
-                navigationDeferred?.complete(Unit)
-                navigationDeferred = null
+                completeNavigationWaiters()
                 // Record in browser history
                 val histUrl = shownUrl
                 val histTitle = view.title ?: ""
@@ -1129,8 +1167,7 @@ class BrowserUseManager(
                 if (request.isForMainFrame) {
                     _isLoading.value = false
                     Log.e(TAG, "Navigation error: ${error.description}")
-                    navigationDeferred?.complete(Unit)
-                    navigationDeferred = null
+                    completeNavigationWaiters()
                 }
             }
 
@@ -1881,10 +1918,10 @@ class BrowserUseManager(
         var timeoutOutcome: BrowserNavigationTimeoutRule.Outcome? = null
 
         withContext(Dispatchers.Main) {
-            // A wait still open belongs to a navigation this one replaces:
-            // end it rather than leave it for its own timer.
-            navigationDeferred?.complete(Unit)
-            navigationDeferred = deferred
+            // [audit-26] Register alongside any wait still open; the
+            // finish of this load completes both instead of orphaning
+            // the earlier wait.
+            navigationWaiters.add(deferred)
             navigationCommitted = false
             _isLoading.value = true
             // Re-assert the last applied viewport before loadUrl. Intercepted
@@ -1922,23 +1959,23 @@ class BrowserUseManager(
         // Wait with timeout
         val handler = Handler(Looper.getMainLooper())
         val timeoutRunnable = Runnable {
-            // Only the wait this timer was started for: `===` is the
-            // generation check, so a timer can never end a later navigation's
-            // wait (and it is removed in `finally` however the wait ends).
-            if (navigationDeferred === deferred) {
-                // [FIX-261114-23] A navigation that has not reached the page
-                // after 30 s is stopped: there is nothing to look at, and it
-                // would keep the renderer and the network busy under the next
-                // action. One that has is only slow to finish and is left
-                // loading, so its images and scripts can still arrive.
-                val outcome = BrowserNavigationTimeoutRule.onTimeout(committed = navigationCommitted)
-                timeoutOutcome = outcome
-                if (outcome == BrowserNavigationTimeoutRule.Outcome.STOPPED) runCatching { webView.stopLoading() }
-                Log.w(TAG, "Navigation timed out for $normalized committed=$navigationCommitted -> $outcome")
-                _isLoading.value = false
-                navigationDeferred = null
-                deferred.complete(Unit)
+            // [audit-26] This timer ends its own wait unconditionally —
+            // identity-gating it on a shared slot is what let superseded
+            // waits hang. Stopping the load / clearing isLoading only
+            // happens when no newer wait is still relying on the load.
+            val wasLast = expireNavigationWaiter(deferred)
+            // [FIX-261114-23] A navigation that has not reached the page
+            // after 30 s is stopped: there is nothing to look at, and it
+            // would keep the renderer and the network busy under the next
+            // action. One that has is only slow to finish and is left
+            // loading, so its images and scripts can still arrive.
+            val outcome = BrowserNavigationTimeoutRule.onTimeout(committed = navigationCommitted)
+            timeoutOutcome = outcome
+            if (wasLast && outcome == BrowserNavigationTimeoutRule.Outcome.STOPPED) {
+                runCatching { webView.stopLoading() }
             }
+            Log.w(TAG, "Navigation timed out for $normalized committed=$navigationCommitted -> $outcome")
+            if (wasLast) _isLoading.value = false
         }
         handler.postDelayed(timeoutRunnable, NAVIGATION_TIMEOUT_MS)
 
@@ -1946,6 +1983,9 @@ class BrowserUseManager(
             deferred.await()
         } finally {
             handler.removeCallbacks(timeoutRunnable)
+            // [audit-26] A cancelled wait must not linger in the registry
+            // and make later timeouts think a newer wait exists.
+            navigationWaiters.remove(deferred)
         }
 
         _currentURL.value = _currentURL.value.ifEmpty { normalized }
@@ -3836,9 +3876,35 @@ class BrowserUseManager(
      */
     fun currentProfileSnapshot(): UserAgentProfile = currentProfile
 
-    fun goBack() { if (webView.canGoBack()) webView.goBack() }
-    fun goForward() { if (webView.canGoForward()) webView.goForward() }
-    fun reload() { webView.reload() }
+    fun goBack() {
+        if (!webView.canGoBack()) return
+        // [audit-20] Pre-arm the borrow when the back target is an auth
+        // page; history navigation skips shouldOverrideUrlLoading.
+        armBorrowIfAuth(historyTargetUrl(-1))
+        webView.goBack()
+    }
+
+    fun goForward() {
+        if (!webView.canGoForward()) return
+        armBorrowIfAuth(historyTargetUrl(1))
+        webView.goForward()
+    }
+
+    fun reload() {
+        armBorrowIfAuth(_currentURL.value)
+        webView.reload()
+    }
+
+    private fun historyTargetUrl(delta: Int): String? = runCatching {
+        val list = webView.copyBackForwardList()
+        list.getItemAtIndex(list.currentIndex + delta)?.url
+    }.getOrNull()
+
+    private fun armBorrowIfAuth(url: String?) {
+        if (GoogleAuthRouter.isGoogleAuthFlow(url)) {
+            WebViewNetworkProxy.beginGoogleAuthOverride(borrowToken)
+        }
+    }
     fun stopLoading() { webView.stopLoading(); _isLoading.value = false }
 
     /**
@@ -3856,7 +3922,7 @@ class BrowserUseManager(
      */
     suspend fun reloadAndWait() {
         val deferred = CompletableDeferred<Unit>()
-        navigationDeferred = deferred
+        navigationWaiters.add(deferred)
         _isLoading.value = true
         val url = _currentURL.value
         if (url.isEmpty() || url == "about:blank") {
@@ -3869,19 +3935,21 @@ class BrowserUseManager(
             // as the reported URL but with our meta-viewport in effect.
             webView.loadDataWithBaseURL(null, BLANK_PAGE_HTML, "text/html", "utf-8", null)
         } else {
+            armBorrowIfAuth(url)
             webView.reload()
         }
         val handler = Handler(Looper.getMainLooper())
         val timeoutRunnable = Runnable {
-            if (navigationDeferred === deferred) {
-                _isLoading.value = false
-                deferred.complete(Unit)
-                navigationDeferred = null
-            }
+            // [audit-26] End this wait even if a newer navigation has
+            // registered since; only clear isLoading when none remain.
+            if (expireNavigationWaiter(deferred)) _isLoading.value = false
         }
         handler.postDelayed(timeoutRunnable, NAVIGATION_TIMEOUT_MS)
-        try { deferred.await() } finally { handler.removeCallbacks(timeoutRunnable) }
-        _isLoading.value = false
+        try { deferred.await() } finally {
+            handler.removeCallbacks(timeoutRunnable)
+            navigationWaiters.remove(deferred)
+        }
+        if (navigationWaiters.isEmpty()) _isLoading.value = false
     }
 
     /**
@@ -3896,20 +3964,21 @@ class BrowserUseManager(
      */
     suspend fun loadBlankPage() {
         val deferred = CompletableDeferred<Unit>()
-        navigationDeferred = deferred
+        navigationWaiters.add(deferred)
         _isLoading.value = true
         webView.loadDataWithBaseURL(null, BLANK_PAGE_HTML, "text/html", "utf-8", null)
         val handler = Handler(Looper.getMainLooper())
         val timeoutRunnable = Runnable {
-            if (navigationDeferred === deferred) {
-                _isLoading.value = false
-                deferred.complete(Unit)
-                navigationDeferred = null
-            }
+            // [audit-26] End this wait even if a newer navigation has
+            // registered since; only clear isLoading when none remain.
+            if (expireNavigationWaiter(deferred)) _isLoading.value = false
         }
         handler.postDelayed(timeoutRunnable, NAVIGATION_TIMEOUT_MS)
-        try { deferred.await() } finally { handler.removeCallbacks(timeoutRunnable) }
-        _isLoading.value = false
+        try { deferred.await() } finally {
+            handler.removeCallbacks(timeoutRunnable)
+            navigationWaiters.remove(deferred)
+        }
+        if (navigationWaiters.isEmpty()) _isLoading.value = false
     }
 
     fun loadURL(urlString: String) {

@@ -20778,6 +20778,17 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
             com.openminis.app.agent.jobs.AgentJobRegistry.unregisterQueuedStarter(key)
             com.openminis.app.agent.jobs.AgentJobRegistry.unregisterInterruptedCounter(key)
         }
+        // [audit-18] The browser pool is per-VM (helpers adopt the
+        // parent's and must never release it). Destroying its tabs here
+        // hands back the Google-auth proxy borrow via
+        // releaseTabResources; without this, a VM cleared mid-OAuth
+        // leaked the process-wide override forever (idle eviction holds
+        // only a WeakReference to the pool, so nothing ever released the
+        // tabs). The persisted tab snapshot is left on disk so reopening
+        // the session can still restore URLs.
+        if (helperConfig == null) {
+            runCatching { _browserTabPoolRef?.destroyAllTabs(persistSnapshot = false) }
+        }
         super.onCleared()
         // Tear down whichever shell was actually serving this VM. Terminate
         // both ids when the rename happened, since a draft shell may still

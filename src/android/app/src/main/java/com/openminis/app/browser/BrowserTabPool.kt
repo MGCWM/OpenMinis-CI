@@ -448,6 +448,30 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
     }
 
     /**
+     * The concrete tab a pool-level action (set_viewport / set_user_agent /
+     * hold_tab) acts on. An explicit tab_id was already ownership-checked by
+     * the dispatcher; without one, the chat acts on its selected tab and an
+     * agent on ITS OWN most recent tab — never the chat's selected tab,
+     * which is how an agent used to rewrite the human's UA / hold their tab.
+     * Null when the named tab is gone or the agent owns nothing yet.
+     */
+    private fun resolvePoolActionTab(input: BrowserActionInput, owner: String?): Tab? {
+        input.tabId?.let { id -> return _tabs.value.firstOrNull { it.id == id } }
+        if (isPrivileged(owner)) return activeTab()
+        val id = preferredTab(owner) ?: tabIdsOwnedBy(owner!!).firstOrNull() ?: return null
+        return _tabs.value.firstOrNull { it.id == id }
+    }
+
+    /** Busy error shared by the pool-level actions when a tab lock times out. */
+    private fun tabBusyError(tabId: Int): BrowserActionResult = BrowserActionResult.error(
+        context.getString(
+            R.string.browser_use_tab_busy_timeout,
+            tabId,
+            (TAB_SERIAL_WAIT_TIMEOUT_MS / 1000L).toInt(),
+        ),
+    )
+
+    /**
      * Close every tab an agent owns and forget its bookkeeping, so the slots
      * return to the chat and to other agents. Idempotent.
      */
@@ -938,8 +962,10 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             }
             // Already scoped to the caller's own tabs by listTabs(owner).
             BrowserAction.LIST_TABS -> listTabs(owner)
-            BrowserAction.SET_VIEWPORT -> handleSetViewport(input)
-            BrowserAction.SET_USER_AGENT -> handleSetUserAgent(input)
+            BrowserAction.SET_VIEWPORT ->
+                ownershipViolation(input.tabId) ?: handleSetViewport(input, owner)
+            BrowserAction.SET_USER_AGENT ->
+                ownershipViolation(input.tabId) ?: handleSetUserAgent(input, owner)
             BrowserAction.RESTORE_TABS -> restoreTabs(owner)
             BrowserAction.RECORD_START -> recordStart(input)
             BrowserAction.RECORD_STOP -> recordStop()
@@ -947,7 +973,8 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             BrowserAction.LIST_MACROS -> listMacros()
             BrowserAction.KEEP_ALIVE -> keepAlive(input)
             BrowserAction.EXPORT_MACRO -> exportMacro(input)
-            BrowserAction.HOLD_TAB -> holdTab(input)
+            BrowserAction.HOLD_TAB ->
+                ownershipViolation(input.tabId) ?: holdTab(input, owner)
             else -> {
                 ownershipViolation(input.tabId)?.let { return it }
                 // [T-browser-use-per-tab-serial-android] Serialize per explicit
@@ -1112,7 +1139,10 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             consumePreemptNotice(requestedId)?.let { return BrowserActionResult.error(it) }
         }
         val tab = acquireTab(requestedId, owner)
-            ?: return BrowserActionResult.error("Failed to acquire browser tab")
+            ?: return BrowserActionResult.error(
+                "All browser tabs are busy or belong to other agents — " +
+                    "retry shortly, or close_tab one of yours first",
+            )
         // [FIX-261114-24] A viewport change made while this tab was busy.
         applyPendingViewport(tab, input.action)
         // (GH#245) If acquireTab just rebuilt the tab this call named, say so
@@ -1316,8 +1346,10 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             // busy (inUse, incl. the post-action grace hold) AND we're at
             // MAX_TABS so a new tab can't be created, do NOT overwrite a busy tab
             // — that's the trampling this task forbids. Wait (bounded) for a tab
-            // to free up; only fall back to reusing the least-recently-active tab
-            // if nothing frees within the wait window.
+            // to free up; if nothing frees within the wait window, fail busy
+            // (null) — never fall back to a tab that did not pass the
+            // !inUse + mayUse checks above, or the wait was theatre and a
+            // sibling's / in-flight tab gets driven anyway.
             // [T-android-browser-tab-ownership] "Free" means free AND mine (or
             // unowned when privileged): grabbing a sibling's idle tab is the
             // trampling this exists to stop.
@@ -1335,7 +1367,7 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
                     if (picked != null) break
                 }
             }
-            picked ?: currentTabs.firstOrNull()
+            picked
         }
 
         if (tab != null) {
@@ -1507,13 +1539,13 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
         manager.viewportOverride = { customViewportOverride() }
 
         // Setup window.open / close handlers
-        manager.onNewWindow = { resultMsg -> handleNewWindow(resultMsg) }
+        manager.onNewWindow = { resultMsg -> handleNewWindow(resultMsg, id) }
         manager.onCloseWindow = { handleCloseWindow(manager) }
         wireDownloadHandlers(manager)
         // [T-android-browser-origin-overrides-2026-10] Navigation hook + seed
         // for the per-origin override applier.
         manager.onPageChanged = { url -> handleTabPageChanged(id, url) }
-        manager.onNewTabRequest = { url -> openBlankLinkTab(url) }
+        manager.onNewTabRequest = { url -> openBlankLinkTab(url, id) }
         appliedConfigs[id] = AppliedConfig(null, initialUserAgent(), vpW, vpH)
 
         val tab = Tab(id = id, manager = manager)
@@ -1679,45 +1711,46 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
 
     // -- window.open / close --
 
-    private fun handleNewWindow(resultMsg: Message) {
+    /**
+     * window.open from tab [openerTabId]. Goes through [createTab] so the
+     * popup counts against the per-pool ceiling AND the process-wide
+     * registry cap, inherits the opener's owner (an agent's OAuth popup is
+     * the agent's tab, not the chat's), and starts `inUse` through its load
+     * grace so an implicit action cannot claim it mid-navigation. It used to
+     * hand-roll a tab past all three.
+     */
+    private fun handleNewWindow(resultMsg: Message, openerTabId: Int) {
+        val opener = _tabs.value.firstOrNull { it.id == openerTabId }
+        val owner = tabOwner[openerTabId]
         val currentTabs = _tabs.value.toMutableList()
-        if (currentTabs.size >= MAX_TABS) {
-            Log.w(TAG, "window.open rejected: max tabs reached")
+        val tab = createTab(
+            currentTabs,
+            owner = owner,
+            profileHint = opener?.manager?.currentProfileSnapshot(),
+        )
+        if (tab == null) {
+            Log.w(TAG, "window.open rejected: tab capacity reached")
             return
         }
-        syncGlobalDefaultsFromStore()
-        val id = nextTabId++
-        val newWebView = WebView(context)
-        val manager = BrowserUseManager(
-            newWebView,
-            userAgentProfile,
-            sessionIdProvider = { sessionId },
-            appContext = context.applicationContext,
-        )
-        if (userAgentProfile == UserAgentProfile.CUSTOM && !customUserAgentString.isNullOrEmpty()) {
-            manager.setUserAgent(userAgentProfile, customUserAgentString)
+        // The popup navigation itself loads the page; no blank-page load.
+        tab.needsInitialBlankPage = false
+        if (owner != null && !isPrivileged(owner)) {
+            tabOwner[tab.id] = owner
+            lastTabByOwner[owner] = tab.id
+        } else {
+            // The chat's own popup is what the human expects to see.
+            _selectedTabId.value = tab.id
         }
-        val (vpW, vpH) = resolvedViewportSize()
-        manager.applyViewport(vpW, vpH)
-        manager.viewportOverride = { customViewportOverride() }
-        manager.onNewWindow = { msg -> handleNewWindow(msg) }
-        manager.onCloseWindow = { handleCloseWindow(manager) }
-        wireDownloadHandlers(manager)
-        manager.onPageChanged = { url -> handleTabPageChanged(id, url) }
-        manager.onNewTabRequest = { url -> openBlankLinkTab(url) }
-        appliedConfigs[id] = AppliedConfig(null, initialUserAgent(), vpW, vpH)
-
-        val tab = Tab(id = id, manager = manager)
-        currentTabs.add(tab)
-        _tabs.value = currentTabs
-        _selectedTabId.value = id
+        armImplicitGraceRelease(tab)
+        updateTabs()
 
         // Send the WebView transport back
         val transport = resultMsg.obj as? WebView.WebViewTransport
-        transport?.webView = newWebView
+        transport?.webView = tab.manager.webView
         resultMsg.sendToTarget()
+        saveState()
 
-        Log.i(TAG, "window.open → created tab $id")
+        Log.i(TAG, "window.open → created tab ${tab.id} (opener $openerTabId)")
     }
 
     private fun handleCloseWindow(manager: BrowserUseManager) {
@@ -1925,7 +1958,7 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
      * the ownership bookkeeping — then empties the list in one publish so
      * observers see a single transition rather than N.
      */
-    fun destroyAllTabs() {
+    fun destroyAllTabs(persistSnapshot: Boolean = true) {
         val doomed = _tabs.value
         if (doomed.isEmpty()) return
         // Publish the empty list FIRST: anything rendering a tab drops it
@@ -1938,7 +1971,10 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             lastTabByOwner.entries.removeAll { it.value == tab.id }
         }
         savedURLs.clear()
-        saveState()
+        // [audit-18] VM teardown passes persistSnapshot=false: the tabs
+        // die with the VM, but the on-disk snapshot stays so reopening
+        // the session can restore their URLs.
+        if (persistSnapshot) saveState()
         Log.i(TAG, "destroyed ${doomed.size} tab(s) and released their WebViews")
     }
 
@@ -2025,26 +2061,30 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
         tab.inUseGraceJob = null
         tabLocks.remove(tab.id)
         appliedConfigs.remove(tab.id)
-        // [fix24-W3] The pool never called manager.dispose() — it tears the
-        // WebView down directly — so the document-start handles (init scripts
-        // + kill-guard noops) and legacy spill files were never released on
-        // the pool's reclaim path. Free them here, on the same Main-thread
-        // path, before the WebView itself dies. Both helpers are idempotent
-        // and swallow provider quirks (remove() no-ops on WebView 138).
-        runCatching { tab.manager.releaseDocumentStartArtifacts() }
-        // [fix27] Same reason the Google-auth proxy borrow must be handed
-        // back here too: this path destroys the WebView without ever running
-        // dispose(), so a tab reclaimed mid-OAuth would otherwise leak the
-        // process-wide ProxyController override.
-        runCatching { WebViewNetworkProxy.endGoogleAuthOverride(tab.manager.borrowToken) }
-        try {
-            val webView = tab.manager.webView
-            webView.stopLoading()
-            (webView.parent as? android.view.ViewGroup)?.removeView(webView)
-            webView.loadUrl("about:blank")
-            webView.destroy()
-        } catch (t: Throwable) {
-            Log.w(TAG, "Tab ${tab.id} teardown failed: ${t.message}")
+        // [audit-25] One teardown path: manager.dispose() is idempotent
+        // and now covers everything this function used to hand-roll
+        // (document-start artifacts [fix24-W3], Google-auth borrow
+        // hand-back [fix27]) plus what it missed — cancelling in-flight
+        // navigation/async-JS deferreds, answering a parked file
+        // chooser, clearing callbacks and removing the JS bridge.
+        // Hand-rolling a subset here is how those leaked.
+        val disposed = runCatching { tab.manager.dispose() }
+        if (disposed.isFailure) {
+            // dispose() asserts Main; if a caller ever releases off-Main
+            // or teardown throws midway, fall back to the old manual
+            // sequence so the renderer still dies.
+            Log.w(TAG, "Tab ${tab.id} dispose failed, manual teardown: ${disposed.exceptionOrNull()?.message}")
+            runCatching { tab.manager.releaseDocumentStartArtifacts() }
+            runCatching { WebViewNetworkProxy.endGoogleAuthOverride(tab.manager.borrowToken) }
+            try {
+                val webView = tab.manager.webView
+                webView.stopLoading()
+                (webView.parent as? android.view.ViewGroup)?.removeView(webView)
+                webView.loadUrl("about:blank")
+                webView.destroy()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Tab ${tab.id} teardown failed: ${t.message}")
+            }
         }
     }
 
@@ -2058,20 +2098,22 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
     }
 
     override fun registrySnapshot(): List<BrowserTabPoolRegistry.TabInfo> =
-        _tabs.value.map { BrowserTabPoolRegistry.TabInfo(it.id, it.inUse, it.lastActivityDate) }
+        _tabs.value.map {
+            BrowserTabPoolRegistry.TabInfo(it.id, it.inUse, it.lastActivityDate, held = isHeld(it))
+        }
 
-    override fun evictTabForRegistry(id: Int) {
+    override fun evictTabForRegistry(id: Int): Boolean {
         val currentTabs = _tabs.value.toMutableList()
         val idx = currentTabs.indexOfFirst { it.id == id }
-        if (idx < 0) return
+        if (idx < 0) return false
         val tab = currentTabs[idx]
         // Safety net: the registry picked this tab as idle, but it scanned a
         // snapshot and the main thread may have handed the tab out since.
         // Preempting something the registry believed was free would break the
         // "idle first" guarantee silently, so decline instead.
-        if (tab.inUse) return
+        if (tab.inUse) return false
         // [T-android-hold-tab-2026-10] Explicitly held tabs are not idle.
-        if (isHeld(tab)) return
+        if (isHeld(tab)) return false
         val url = tab.manager.currentURL.value
         if (url.isNotEmpty()) savedURLs[id] = url
         currentTabs.removeAt(idx)
@@ -2084,6 +2126,7 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
         )
         saveState()
         Log.i(TAG, "Evicted tab $id at registry request (url=${url.take(60)})")
+        return true
     }
 
     override fun preemptTabForRegistry(id: Int) {
@@ -2235,6 +2278,12 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
                     ViewportApplyRule.Step.DEFER -> { pendingViewportTabs.add(tab.id); deferred++ }
                     ViewportApplyRule.Step.APPLY -> {
                         if (!lock.tryLock()) { pendingViewportTabs.add(tab.id); deferred++; continue }
+                        // [audit-26] The serial lock alone does not stop an
+                        // implicit navigate from picking this idle tab
+                        // mid-reload (acquire checks inUse, not the lock);
+                        // mark it in use for the reload's duration. APPLY
+                        // only runs when !busy, so inUse was false.
+                        tab.inUse = true
                         try {
                             pendingViewportTabs.remove(tab.id)
                             tab.manager.applyViewport(target.first, target.second)
@@ -2243,6 +2292,7 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
                             // the stale pre-reload values.
                             tab.manager.reloadAndWait()
                         } finally {
+                            tab.inUse = false
                             lock.unlock()
                         }
                     }
@@ -2276,13 +2326,32 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
         if (action != BrowserAction.NAVIGATE) tab.manager.reloadAndWait()
     }
 
-    private suspend fun handleSetViewport(input: BrowserActionInput): BrowserActionResult = withContext(Dispatchers.Main) {
+    private suspend fun handleSetViewport(
+        input: BrowserActionInput,
+        owner: String?,
+    ): BrowserActionResult = withContext(Dispatchers.Main) {
+        // The session viewport itself is pool-wide by design, but the
+        // per-origin memory must key off the CALLER's tab — an agent used to
+        // read/write the override for whatever origin the chat's selected
+        // tab happened to be on. An agent with no tab of its own gets
+        // nothing to key off and is told to open one first.
+        val target = resolvePoolActionTab(input, owner)
+        if (input.tabId != null && target == null) {
+            return@withContext BrowserActionResult.error(
+                "set_viewport: tab ${input.tabId} not found (list_tabs shows ids)",
+            )
+        }
+        if (!isPrivileged(owner) && target == null) {
+            return@withContext BrowserActionResult.error(
+                "set_viewport: you have no tab open — action: new_tab first",
+            )
+        }
         if (input.reset) {
             val deferred = resetSessionViewport()
             // [T-android-browser-origin-overrides-2026-10] Also drop the
-            // per-origin override for the active tab's origin, so navigating
+            // per-origin override for the target tab's origin, so navigating
             // back doesn't silently resurrect it.
-            val cleared = currentOriginForOverride()?.let { origin -> originOverrides.remove(origin) != null } == true
+            val cleared = currentOriginForOverride(target)?.let { origin -> originOverrides.remove(origin) != null } == true
             if (cleared) saveOriginOverrides()
             val (w, h) = resolvedViewportSize()
             return@withContext BrowserActionResult(
@@ -2299,9 +2368,9 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             )
         }
         val deferred = setSessionViewport(w, h)
-        // Remember for the current origin too (survives restarts; scoped to
-        // the site instead of the whole session).
-        val origin = currentOriginForOverride()
+        // Remember for the target tab's origin too (survives restarts; scoped
+        // to the site instead of the whole session).
+        val origin = currentOriginForOverride(target)
         if (origin != null) {
             val ov = originOverrides.getOrPut(origin) { OriginOverride() }
             ov.vw = w
@@ -2320,12 +2389,25 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
      * hold_minutes (default 10, cap 120). Use around login flows: SMS code →
      * submit must not lose its tab to the idle timeout / memory pressure.
      */
-    private fun holdTab(input: BrowserActionInput): BrowserActionResult {
+    private suspend fun holdTab(input: BrowserActionInput, owner: String?): BrowserActionResult {
         val minutes = (input.holdMinutes ?: 10).coerceIn(1, 120)
-        val tabId = input.tabId ?: _selectedTabId.value
-        val tab = _tabs.value.firstOrNull { it.id == tabId }
-            ?: return BrowserActionResult.error("hold_tab: tab $tabId not found (list_tabs shows ids)")
-        tab.holdUntil = System.currentTimeMillis() + minutes * 60_000L
+        val tab = withContext(Dispatchers.Main) { resolvePoolActionTab(input, owner) }
+            ?: return BrowserActionResult.error(
+                if (input.tabId != null) "hold_tab: tab ${input.tabId} not found (list_tabs shows ids)"
+                else "hold_tab: you have no tab open — action: new_tab first",
+            )
+        val tabId = tab.id
+        // Under the tab's serial lock, like every other action on it, so the
+        // hold cannot land mid-action on a tab another call is driving.
+        val mutex = lockForTab(tabId)
+        if (!BrowserActionGuard.lockWithin(mutex, TAB_SERIAL_WAIT_TIMEOUT_MS)) {
+            return tabBusyError(tabId)
+        }
+        try {
+            tab.holdUntil = System.currentTimeMillis() + minutes * 60_000L
+        } finally {
+            mutex.unlock()
+        }
         postPoolNotice("Note: tab $tabId is held for ${minutes}min (no idle/memory eviction).")
         return BrowserActionResult(
             text = "Tab $tabId held for $minutes minute(s) — idle-timeout, registry and " +
@@ -3040,12 +3122,19 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
      * is swallowed by the popup blocker (no user gesture). Open it as a real
      * background tab instead of losing the navigation entirely.
      */
-    private fun openBlankLinkTab(url: String) {
+    private fun openBlankLinkTab(url: String, openerTabId: Int) {
         evictionScope.launch(Dispatchers.Main) {
             runCatching {
+                val owner = tabOwner[openerTabId]
                 val tabs = _tabs.value.toMutableList()
-                val tab = createTab(tabs, url, null)
+                val tab = createTab(tabs, url, owner)
                 if (tab != null) {
+                    if (owner != null && !isPrivileged(owner)) {
+                        tabOwner[tab.id] = owner
+                        lastTabByOwner[owner] = tab.id
+                    }
+                    armImplicitGraceRelease(tab)
+                    updateTabs()
                     Log.i(TAG, "blank-link opened as tab ${tab.id}: ${url.take(80)}")
                 }
             }.onFailure { Log.w(TAG, "blank-link tab failed: ${it.message}") }
@@ -3103,8 +3192,8 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
     private fun activeTab(): Tab? =
         _tabs.value.firstOrNull { it.id == _selectedTabId.value } ?: _tabs.value.firstOrNull()
 
-    private fun currentOriginForOverride(): String? =
-        originOf(activeTab()?.manager?.currentURL?.value)
+    private fun currentOriginForOverride(tab: Tab? = activeTab()): String? =
+        originOf(tab?.manager?.currentURL?.value)
 
     /**
      * After a navigation commits: keep the saved-tab URL fresh and apply any
@@ -3196,10 +3285,37 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
     }
 
     /** [T-android-browser-origin-overrides-2026-10] Agent set_user_agent: per-tab + per-origin. */
-    private suspend fun handleSetUserAgent(input: BrowserActionInput): BrowserActionResult = withContext(Dispatchers.Main) {
+    private suspend fun handleSetUserAgent(
+        input: BrowserActionInput,
+        owner: String?,
+    ): BrowserActionResult {
         val profile = input.userAgent ?: UserAgentProfile.MOBILE_CHROME
-        val tab = (input.tabId?.let { id -> _tabs.value.firstOrNull { it.id == id } }) ?: activeTab()
-            ?: return@withContext BrowserActionResult.error("set_user_agent: no tab open")
+        val tab = withContext(Dispatchers.Main) { resolvePoolActionTab(input, owner) }
+            ?: return BrowserActionResult.error(
+                when {
+                    input.tabId != null ->
+                        "set_user_agent: tab ${input.tabId} not found (list_tabs shows ids)"
+                    isPrivileged(owner) -> "set_user_agent: no tab open"
+                    else -> "set_user_agent: you have no tab open — action: new_tab first"
+                },
+            )
+        // UA + viewport + reload under the tab's serial lock: switching the
+        // UA under a concurrent navigate/screenshot on the same tab is the
+        // identity-swap race D9 forbids, and the per-origin memory below is
+        // keyed off this tab's URL, which must not move mid-write.
+        val mutex = lockForTab(tab.id)
+        if (!BrowserActionGuard.lockWithin(mutex, TAB_SERIAL_WAIT_TIMEOUT_MS)) {
+            return tabBusyError(tab.id)
+        }
+        try {
+            return withContext(Dispatchers.Main) { applySetUserAgent(tab, profile) }
+        } finally {
+            mutex.unlock()
+        }
+    }
+
+    /** Main-thread body of [handleSetUserAgent], run under the tab's lock. */
+    private fun applySetUserAgent(tab: Tab, profile: UserAgentProfile): BrowserActionResult {
         val custom = if (profile == UserAgentProfile.CUSTOM) customUserAgentString else null
         tab.manager.applyUserAgentQuiet(profile, custom)
         val hasPage = tab.manager.currentURL.value.isNotEmpty()
@@ -3225,7 +3341,7 @@ class BrowserTabPool(private val context: Context) : BrowserTabPoolRegistry.Regi
             suffix = " — remembered for $origin (re-applies on revisit, survives restarts)"
         }
         val vp = profile.viewportSize
-        BrowserActionResult(text = "Switched to ${profile.value} (${vp.first}x${vp.second})$suffix")
+        return BrowserActionResult(text = "Switched to ${profile.value} (${vp.first}x${vp.second})$suffix")
     }
 
     /** [T-android-browser-origin-overrides-2026-10] Reopen the last saved tab set. */

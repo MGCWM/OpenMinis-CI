@@ -25,17 +25,20 @@ class BrowserNavigationTimeoutTest {
     @Test
     fun `navigate applies the rule on the timer, and nowhere else stops a load`() {
         val src = ProductionSources.read("browser/BrowserUseManager.kt")
-        val nav = src.substringAfter("private suspend fun navigate(urlString: String?): BrowserActionResult {")
+        val nav = src.substringAfter("private suspend fun navigate(")
             .substringBefore("private suspend fun navigationMetadata(): String {")
         assertTrue(nav.contains("BrowserNavigationTimeoutRule.onTimeout(committed = navigationCommitted)"))
-        assertTrue(nav.contains("if (outcome == BrowserNavigationTimeoutRule.Outcome.STOPPED) runCatching { webView.stopLoading() }"))
+        assertTrue(nav.contains("if (wasLast && outcome == BrowserNavigationTimeoutRule.Outcome.STOPPED)"))
         assertEquals("stopLoading only on the timeout", 1, Regex("""stopLoading\(\)""").findAll(nav).count())
-        // The timer acts only on the wait it was started for, and is removed however the wait ends.
+        // [audit-26] The timer ends its own wait unconditionally (no
+        // shared-slot identity gate that let superseded waits hang), and
+        // is removed however the wait ends.
         val timer = nav.substringAfter("val timeoutRunnable = Runnable {").substringBefore("handler.postDelayed(timeoutRunnable")
-        assertTrue(timer.contains("if (navigationDeferred === deferred) {"))
-        assertTrue(nav.contains("try {\n            deferred.await()\n        } finally {\n            handler.removeCallbacks(timeoutRunnable)\n        }"))
-        // A new navigation ends the wait it replaces and starts uncommitted.
-        assertTrue(nav.contains("navigationDeferred?.complete(Unit)\n            navigationDeferred = deferred\n            navigationCommitted = false"))
+        assertTrue(timer.contains("val wasLast = expireNavigationWaiter(deferred)"))
+        assertTrue(nav.contains("handler.removeCallbacks(timeoutRunnable)"))
+        assertTrue(nav.contains("navigationWaiters.remove(deferred)"))
+        // A new navigation registers alongside any open wait and starts uncommitted.
+        assertTrue(nav.contains("navigationWaiters.add(deferred)\n            navigationCommitted = false"))
         // Committed = the page has content, or finished.
         assertTrue(src.contains("override fun onPageCommitVisible(view: WebView, url: String?) {"))
         assertEquals(2, Regex("""navigationCommitted = true""").findAll(src).count())

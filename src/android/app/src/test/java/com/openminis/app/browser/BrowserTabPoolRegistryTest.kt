@@ -34,9 +34,14 @@ class BrowserTabPoolRegistryTest {
 
         override fun registrySnapshot() = tabs.toList()
 
-        override fun evictTabForRegistry(id: Int) {
+        override fun evictTabForRegistry(id: Int): Boolean {
+            // Mirror the real pool: busy/held tabs decline, and a declined
+            // eviction frees nothing.
+            val tab = tabs.firstOrNull { it.id == id } ?: return false
+            if (tab.inUse || tab.held) return false
             evicted += id
             tabs.removeAll { it.id == id }
+            return true
         }
 
         override fun preemptTabForRegistry(id: Int) {
@@ -55,8 +60,8 @@ class BrowserTabPoolRegistryTest {
     private val now = System.currentTimeMillis()
 
     /** A tab last active [secondsAgo] ago. Older = more eligible for reclaim. */
-    private fun tab(id: Int, inUse: Boolean = false, secondsAgo: Long = 0) =
-        BrowserTabPoolRegistry.TabInfo(id, inUse, Date(now - secondsAgo * 1000))
+    private fun tab(id: Int, inUse: Boolean = false, secondsAgo: Long = 0, held: Boolean = false) =
+        BrowserTabPoolRegistry.TabInfo(id, inUse, Date(now - secondsAgo * 1000), held = held)
 
     private fun poolOf(count: Int, startId: Int, inUse: Boolean = false) =
         FakePool(*(0 until count).map { tab(startId + it, inUse = inUse) }.toTypedArray())
@@ -136,6 +141,46 @@ class BrowserTabPoolRegistryTest {
         assertTrue(requester.evicted.isEmpty())
         assertTrue(requester.preempted.isEmpty())
         assertEquals(1, sibling.evicted.size)
+    }
+
+    /**
+     * A held idle tab is not a freed slot: it must be skipped for the next
+     * idle candidate, not counted while the pool declines to evict it (that
+     * admitted over the cap on every request).
+     */
+    @Test
+    fun `a held idle tab is skipped for the next idle candidate`() {
+        val requester = poolOf(4, startId = 0)
+        val sibling = FakePool(
+            tab(10, secondsAgo = 9_999, held = true), // oldest, but held
+            tab(11, secondsAgo = 60),
+            tab(12, inUse = true, secondsAgo = 30),
+            tab(13, inUse = true, secondsAgo = 5),
+        )
+        BrowserTabPoolRegistry.register(requester)
+        BrowserTabPoolRegistry.register(sibling)
+
+        assertTrue(BrowserTabPoolRegistry.requestSlot(requester))
+        assertEquals(listOf(11), sibling.evicted)
+        assertTrue(sibling.preempted.isEmpty())
+    }
+
+    /** Only held + busy siblings: the busy one is preempted, held survives. */
+    @Test
+    fun `held tabs alone do not satisfy the slot`() {
+        val requester = poolOf(4, startId = 0)
+        val sibling = FakePool(
+            tab(10, secondsAgo = 9_999, held = true),
+            tab(11, secondsAgo = 9_000, held = true),
+            tab(12, inUse = true, secondsAgo = 30),
+            tab(13, inUse = true, secondsAgo = 5),
+        )
+        BrowserTabPoolRegistry.register(requester)
+        BrowserTabPoolRegistry.register(sibling)
+
+        assertTrue(BrowserTabPoolRegistry.requestSlot(requester))
+        assertTrue(sibling.evicted.isEmpty())
+        assertEquals(listOf(12), sibling.preempted)
     }
 
     // ── Step 3: no idle sibling → preempt the oldest BUSY one ──────────────

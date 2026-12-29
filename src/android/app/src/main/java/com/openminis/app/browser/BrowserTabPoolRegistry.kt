@@ -116,8 +116,11 @@ object BrowserTabPoolRegistry {
          * Destroy an idle tab on behalf of the registry. The caller has
          * already established `inUse == false`; implementations re-check.
          * Must actually release the WebView, not merely drop the list entry.
+         * Returns true only when a tab was actually destroyed — a declined
+         * eviction (tab became busy/held since the snapshot) must not be
+         * counted as a freed slot.
          */
-        fun evictTabForRegistry(id: Int)
+        fun evictTabForRegistry(id: Int): Boolean
 
         /**
          * Destroy an in-flight tab on behalf of the registry. The agent
@@ -131,7 +134,13 @@ object BrowserTabPoolRegistry {
     }
 
     /** The two fields arbitration needs, lifted out of `BrowserTabPool.Tab`. */
-    data class TabInfo(val id: Int, val inUse: Boolean, val lastActivityDate: Date)
+    data class TabInfo(
+        val id: Int,
+        val inUse: Boolean,
+        val lastActivityDate: Date,
+        /** Explicitly held (hold_tab): exempt from idle reclaim, like inUse. */
+        val held: Boolean = false,
+    )
 
     /**
      * Weakly held so a closed chat's pool does not keep its WebViews counted
@@ -178,20 +187,20 @@ object BrowserTabPoolRegistry {
         if (live.sumOf { it.registrySnapshot().size } < GLOBAL_TAB_CAP) return true
 
         val now = System.currentTimeMillis()
-        var idleVictim: Victim? = null
+        val idleVictims = mutableListOf<Victim>()
         var busyVictim: Victim? = null
 
         // One pass collects both candidate classes, as iOS does, so a cap-hit
-        // does not walk every pool twice.
+        // does not walk every pool twice. Held tabs are NOT idle candidates:
+        // counting one as the freed slot while the pool declines to evict it
+        // let the global cap be exceeded on every subsequent request.
         for (pool in live) {
             if (pool === requester) continue
             for (tab in pool.registrySnapshot()) {
                 val idleFor = now - tab.lastActivityDate.time
-                if (!tab.inUse) {
-                    if (idleVictim == null || idleFor > idleVictim.idleForMs) {
-                        idleVictim = Victim(pool, tab.id, idleFor)
-                    }
-                } else {
+                if (!tab.inUse && !tab.held) {
+                    idleVictims += Victim(pool, tab.id, idleFor)
+                } else if (tab.inUse) {
                     if (busyVictim == null || idleFor > busyVictim.idleForMs) {
                         busyVictim = Victim(pool, tab.id, idleFor)
                     }
@@ -199,14 +208,18 @@ object BrowserTabPoolRegistry {
             }
         }
 
-        idleVictim?.let { v ->
-            Log.i(
-                TAG,
-                "Global cap ($GLOBAL_TAB_CAP) reached — evicting idle tab ${v.tabId} " +
-                    "from a sibling pool (idle ${v.idleForMs / 1000}s)",
-            )
-            v.pool.evictTabForRegistry(v.tabId)
-            return true
+        // Oldest idle first; only an eviction that actually destroyed a tab
+        // frees the slot — a declined one (raced into busy/held) moves on to
+        // the next candidate instead of admitting over the cap.
+        for (v in idleVictims.sortedByDescending { it.idleForMs }) {
+            if (v.pool.evictTabForRegistry(v.tabId)) {
+                Log.i(
+                    TAG,
+                    "Global cap ($GLOBAL_TAB_CAP) reached — evicted idle tab ${v.tabId} " +
+                        "from a sibling pool (idle ${v.idleForMs / 1000}s)",
+                )
+                return true
+            }
         }
         busyVictim?.let { v ->
             Log.i(
