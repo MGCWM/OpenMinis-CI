@@ -10793,6 +10793,7 @@ class ChatViewModel(
 
         viewModelScope.launch {
             var streamLaunched = false
+            var userMessagePersisted = false
             try {
             // [T-android-send-before-load] Never write this turn into the
             // transcript while loadSession is still reading it. loadSession
