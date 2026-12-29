@@ -18,7 +18,6 @@ import com.openminis.app.provider.applyUserAgentOverride
 import com.openminis.app.provider.safeOptString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.invokeOnCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -183,7 +182,7 @@ class AnthropicProvider internal constructor(
         // the next chunk or the 10-minute read timeout. Cancelling the
         // OkHttp call closes the socket immediately.
         val call = client.newCall(request)
-        coroutineContext[Job]?.invokeOnCancellation { call.cancel() }
+        coroutineContext[Job]?.invokeOnCompletion { cause -> if (cause != null) call.cancel() }
         val response = call.execute()
         val durationMs = System.currentTimeMillis() - startTime
         // [T-quota-claude-subscription] Errors included: a 429 still reports usage.

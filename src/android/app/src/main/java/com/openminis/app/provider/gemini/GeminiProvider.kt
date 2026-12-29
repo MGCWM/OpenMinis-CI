@@ -17,7 +17,6 @@ import com.openminis.app.provider.LLMProvider
 import com.openminis.app.provider.safeOptString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.invokeOnCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -207,7 +206,7 @@ class GeminiProvider(
         // turn closes the socket instead of billing until the read timeout.
         val response = executeWithThinkingRetry(
             "streamGenerateContent?alt=sse",
-            onCall = { call -> coroutineContext[Job]?.invokeOnCancellation { call.cancel() } },
+            onCall = { call -> coroutineContext[Job]?.invokeOnCompletion { cause -> if (cause != null) call.cancel() } },
         ) { format ->
             buildRequestBody(messages, systemPrompt, maxTokens, temperature, imageParts, tools, thinkingLevel, format)
         }
