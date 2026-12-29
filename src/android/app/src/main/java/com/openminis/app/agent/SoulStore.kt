@@ -521,7 +521,10 @@ lang: "auto"
         }
     }
 
-    /** Atomic write through a `.tmp` sibling, then rename. */
+    /** Atomic write through a unique `.tmp` sibling, then rename. Serialized:
+     *  concurrent saves used to share one fixed tmp path and could rename a
+     *  half-written mix of two versions over SOUL.md. */
+    @Synchronized
     fun save(context: Context, file: SoulFile) {
         val target = fileLocation(context)
         target.parentFile?.mkdirs()
@@ -536,7 +539,7 @@ lang: "auto"
             ),
         )
         val text = SoulMDParser.serialize(onDisk)
-        val tmp = File(target.parentFile, "${target.name}.tmp")
+        val tmp = File(target.parentFile, "${target.name}.${java.util.UUID.randomUUID()}.tmp")
         tmp.writeText(text)
         if (!tmp.renameTo(target)) {
             // Fallback: copy + delete tmp on filesystems that reject

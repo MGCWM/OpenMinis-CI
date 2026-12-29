@@ -7,6 +7,8 @@ import com.openminis.app.auth.OAuthCallbackServer
 import com.openminis.app.logging.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -17,6 +19,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.URI
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -422,27 +425,33 @@ class MCPOAuthController(
      * it holds the newest tokens when the service rotates refresh tokens.
      */
     suspend fun freshness(server: String, oauth: MCPOAuthConfig, serverUrl: String?): Freshness =
+        // Serialize per server across controller instances (the settings
+        // screen builds its own): two concurrent checks would both spend
+        // the same refresh token, and with rotation the loser's
+        // invalid_grant sign-out would delete the winner's new tokens.
+        // The queued caller re-reads inside the lock and sees FRESH.
+        freshnessMutexes.getOrPut(server) { Mutex() }.withLock {
+            freshnessLocked(server, oauth, serverUrl)
+        }
+
+    private suspend fun freshnessLocked(server: String, oauth: MCPOAuthConfig, serverUrl: String?): Freshness =
         withContext(Dispatchers.IO) {
-            var stored = secrets.tokens(server) ?: return@withContext Freshness.NEEDS_SIGN_IN
-            var clientSecret = secrets.clientSecret(server)
-            var resource = McpPkce.canonicalResourceUri(serverUrl)
-            readBridge(server)?.let { b ->
-                val access = b.optString("access_token", "")
-                if (access.isNotEmpty()) {
-                    stored = stored.copy(
-                        accessToken = access,
-                        refreshToken = b.optString("refresh_token", "").ifEmpty { stored.refreshToken },
-                        expiresAtMs = if (b.has("expires_at")) b.optLong("expires_at") * 1000 else stored.expiresAtMs,
-                    )
-                    clientSecret = b.optString("client_secret", "").ifEmpty { clientSecret }
-                    resource = b.optString("resource", "").ifEmpty { resource }
-                }
-            }
+            val current = currentTokens(server, oauth, serverUrl)
+                ?: return@withContext Freshness.NEEDS_SIGN_IN
+            val stored = current.tokens
+            val clientSecret = current.clientSecret
+            val resource = current.resource
             if (stored.expiresAtMs <= 0 || System.currentTimeMillis() <= stored.expiresAtMs - 60_000) {
                 return@withContext Freshness.FRESH
             }
             val refresh = stored.refreshToken
             if (refresh.isNullOrEmpty() || oauth.tokenEndpoint.isBlank() || oauth.clientId.isBlank()) {
+                // The guest may have renewed (and rotated) while we read:
+                // only sign out if the tokens are still the ones we judged.
+                if (tokensChangedSince(server, oauth, serverUrl, stored)) {
+                    AppLogger.info(TAG, "[Refresh] '$server' tokens changed under us - not signing out")
+                    return@withContext Freshness.UNKNOWN
+                }
                 AppLogger.info(TAG, "[Refresh] '$server' expired and has nothing to renew it with")
                 signOut(server)
                 return@withContext Freshness.NEEDS_SIGN_IN
@@ -467,9 +476,17 @@ class MCPOAuthController(
                 return@withContext when (MCPOAuthSignInLogic.tokenFailure(text, status)) {
                     MCPOAuthSignInLogic.TokenFailure.ClientRejected,
                     MCPOAuthSignInLogic.TokenFailure.GrantRejected -> {
-                        AppLogger.error(TAG, "[Refresh] '$server' HTTP $status: the sign-in is no longer accepted - signed out")
-                        signOut(server)
-                        Freshness.NEEDS_SIGN_IN
+                        // invalid_grant also fires when the guest renewed
+                        // first and rotation spent the token we just sent;
+                        // signing out then would delete its fresh tokens.
+                        if (tokensChangedSince(server, oauth, serverUrl, stored)) {
+                            AppLogger.info(TAG, "[Refresh] '$server' HTTP $status but tokens changed under us - not signing out")
+                            Freshness.UNKNOWN
+                        } else {
+                            AppLogger.error(TAG, "[Refresh] '$server' HTTP $status: the sign-in is no longer accepted - signed out")
+                            signOut(server)
+                            Freshness.NEEDS_SIGN_IN
+                        }
                     }
                     is MCPOAuthSignInLogic.TokenFailure.Other -> {
                         AppLogger.error(TAG, "[Refresh] '$server' HTTP $status")
@@ -496,6 +513,45 @@ class MCPOAuthController(
             AppLogger.info(TAG, "[Refresh] '$server' renewed (expiresIn=${expiresIn}s)")
             Freshness.RENEWED
         }
+
+    private class CurrentTokens(
+        val tokens: MCPOAuthStore.StoredTokens,
+        val clientSecret: String?,
+        val resource: String?,
+    )
+
+    /** Stored tokens merged with the bridge (the guest's newest copy). */
+    private fun currentTokens(server: String, oauth: MCPOAuthConfig, serverUrl: String?): CurrentTokens? {
+        var stored = secrets.tokens(server) ?: return null
+        var clientSecret = secrets.clientSecret(server)
+        var resource = McpPkce.canonicalResourceUri(serverUrl)
+        readBridge(server)?.let { b ->
+            val access = b.optString("access_token", "")
+            if (access.isNotEmpty()) {
+                stored = stored.copy(
+                    accessToken = access,
+                    refreshToken = b.optString("refresh_token", "").ifEmpty { stored.refreshToken },
+                    expiresAtMs = if (b.has("expires_at")) b.optLong("expires_at") * 1000 else stored.expiresAtMs,
+                )
+                clientSecret = b.optString("client_secret", "").ifEmpty { clientSecret }
+                resource = b.optString("resource", "").ifEmpty { resource }
+            }
+        }
+        return CurrentTokens(stored, clientSecret, resource)
+    }
+
+    /** True when the tokens on disk are no longer the ones [judged] - a
+     *  concurrent renewal (the guest's) replaced them, so a verdict reached
+     *  against [judged] must not sign the new sign-in out. */
+    private fun tokensChangedSince(
+        server: String,
+        oauth: MCPOAuthConfig,
+        serverUrl: String?,
+        judged: MCPOAuthStore.StoredTokens,
+    ): Boolean {
+        val now = currentTokens(server, oauth, serverUrl)?.tokens ?: return false
+        return now.accessToken != judged.accessToken || now.refreshToken != judged.refreshToken
+    }
 
     /** Re-write the bridge after an edit (e.g. a new client secret or URL) so
      *  the guest's refresh path sees the current material. Best effort. */
@@ -583,6 +639,9 @@ class MCPOAuthController(
 
     companion object {
         private const val TAG = "MCPOAuthController"
+
+        /** Per-server [freshness] locks, shared across controller instances. */
+        private val freshnessMutexes = ConcurrentHashMap<String, Mutex>()
 
         /** How long a redirect that is already on its way may take to land
          *  after Minis is back in front (xAI uses the same 1.5 s). */

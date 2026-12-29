@@ -168,6 +168,9 @@ class WebViewHolder(
                 view: WebView,
                 request: android.webkit.WebResourceRequest,
             ): Boolean {
+                // [leftover] Only main-frame navigations hand off / dispatch;
+                // an iframe to an auth host must not pop a Custom Tab.
+                if (!request.isForMainFrame) return false
                 val urlStr = request.url?.toString()
                 // T234: Google permanently disallows WebView for sign-in /
                 // OAuth. Hand auth-domain navigation to Chrome Custom Tab.

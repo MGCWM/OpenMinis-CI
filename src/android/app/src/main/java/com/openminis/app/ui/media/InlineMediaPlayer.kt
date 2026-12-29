@@ -86,7 +86,10 @@ fun InlineAudioPlayer(
     var position by remember { mutableStateOf("0:00") }
     var error by remember { mutableStateOf<String?>(null) }
 
-    val mediaPlayer = remember { MediaPlayer() }
+    // Keyed by filePath: the DisposableEffect below releases the player on
+    // dispose, so a path change must hand the new effect a fresh player,
+    // not the released one.
+    val mediaPlayer = remember(filePath) { MediaPlayer() }
 
     DisposableEffect(filePath) {
         try {
@@ -112,8 +115,11 @@ fun InlineAudioPlayer(
         onDispose {
             try {
                 if (mediaPlayer.isPlaying) mediaPlayer.stop()
-                mediaPlayer.release()
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            } finally {
+                // release() even when stop() throws, or the player leaks.
+                try { mediaPlayer.release() } catch (_: Exception) {}
+            }
         }
     }
 

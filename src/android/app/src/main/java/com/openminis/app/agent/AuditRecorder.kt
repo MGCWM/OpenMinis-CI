@@ -104,8 +104,11 @@ object AuditRecorder {
                 val url = args.optString("url", "")
                 listOf(action, url).filter { it.isNotBlank() }.joinToString(" ")
             }
-            "memory_write", "memory_get" ->
-                args.optString("key", "").ifBlank { args.optString("name", "") }
+            // [audit-leftover-6] Real fields are content/keywords; key/name
+            // never existed, so the digest was always empty. Content itself
+            // stays out of the log — length only.
+            "memory_write" -> "write ${args.optString("content", "").length} chars"
+            "memory_get" -> args.optString("keywords", "")
             else -> {
                 // Generic: the args minus tool_title, flattened and capped.
                 val copy = JSONObject(argsJson)

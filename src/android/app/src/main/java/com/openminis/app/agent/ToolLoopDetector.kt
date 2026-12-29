@@ -111,6 +111,17 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
     private val lock = Any()
 
     private val history = ArrayDeque<ToolCallRecord>()
+
+    /**
+     * [audit-leftover-7] Calls that passed [check] and are executing now,
+     * by toolCallId. check/record were each locked, but the pair was not:
+     * a concurrent batch of identical calls all checked against the same
+     * history before any of them recorded, so the critical thresholds
+     * could be bypassed by fan-out alone. check() reserves, record()
+     * (or [releasePending] for a call that never runs) releases, and the
+     * thresholds count other in-flight identical calls as already landed.
+     */
+    private val pending = HashMap<String, Pair<String, String>>() // id -> (toolName, argsHash)
     // warningKey -> last bucket index already emitted, used to throttle warnings
     // so the LLM doesn't get the same warning attached on every single tool call.
     private val warningBuckets = HashMap<String, Int>()
@@ -131,6 +142,7 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
     /** Drop all in-flight state. Call on session reset / new chat. */
     fun reset() = synchronized(lock) {
         history.clear()
+        pending.clear()
         warningBuckets.clear()
         missingTitleCount = 0
         scheduledFireExemption = 0
@@ -195,8 +207,27 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
      * skip tool execution and surface `result.message` as a tool-error result
      * when `result.level == CRITICAL`.
      */
-    fun check(toolName: String, params: Map<String, Any?>): LoopCheckResult = synchronized(lock) {
+    /** Drop a [check] reservation for a call that will never run/record. */
+    fun releasePending(toolCallId: String?) {
+        if (toolCallId == null) return
+        synchronized(lock) { pending.remove(toolCallId) }
+    }
+
+    fun check(
+        toolName: String,
+        params: Map<String, Any?>,
+        toolCallId: String? = null,
+    ): LoopCheckResult = synchronized(lock) {
         val argsHash = argsHashFor(toolName, params)
+        // [audit-leftover-7] Other identical calls already in flight count
+        // toward the thresholds; reserve this one before returning NONE /
+        // WARNING so the next concurrent check sees it. A CRITICAL verdict
+        // reserves nothing (the caller records the blocked attempt).
+        val pendingIdentical = pending.values.count { it.first == toolName && it.second == argsHash }
+        fun reserve(result: LoopCheckResult): LoopCheckResult {
+            if (toolCallId != null) pending[toolCallId] = toolName to argsHash
+            return result
+        }
 
         // 1. unknown_tool_repeat — most specific signal, runs first.
         val unknownStreak = countUnknownStreakFromTail(toolName)
@@ -208,7 +239,7 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
             return LoopCheckResult(Level.CRITICAL, msg)
         }
 
-        val noProgressStreak = getNoProgressStreak(toolName, argsHash)
+        val noProgressStreak = getNoProgressStreak(toolName, argsHash) + pendingIdentical
 
         // 2. global_circuit_breaker — universal backstop, before poll-specific
         //    rule so a runaway non-poll loop can't slip past on lower thresholds.
@@ -237,25 +268,25 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
                     "time, or (2) report the task as failed."
                 AppLogger.debug("ToolLoopDetector",
                     "WARNING known_poll_no_progress tool=$toolName streak=$noProgressStreak")
-                return LoopCheckResult(Level.WARNING, msg, "poll:$toolName:$argsHash")
+                return reserve(LoopCheckResult(Level.WARNING, msg, "poll:$toolName:$argsHash"))
             }
         }
 
         // 4. generic_repeat — non-poll tools only; counts non-consecutive hits
         //    so flaky-but-progressing calls eventually fall out of the window.
         if (!isPollTool(toolName, params)) {
-            val totalCount = history.count { it.toolName == toolName && it.argsHash == argsHash }
+            val totalCount = history.count { it.toolName == toolName && it.argsHash == argsHash } + pendingIdentical
             if (totalCount >= config.warningThreshold) {
                 val msg = "[LOOP WARNING] You have called $toolName $totalCount times " +
                     "with identical arguments. If this is not making progress, stop " +
                     "retrying and report the task as failed."
                 AppLogger.debug("ToolLoopDetector",
                     "WARNING generic_repeat tool=$toolName count=$totalCount")
-                return LoopCheckResult(Level.WARNING, msg, "repeat:$toolName:$argsHash")
+                return reserve(LoopCheckResult(Level.WARNING, msg, "repeat:$toolName:$argsHash"))
             }
         }
 
-        return LoopCheckResult.NONE
+        return reserve(LoopCheckResult.NONE)
     }
 
     // ─── after-execution hook ────────────────────────────────────────────────
@@ -273,6 +304,9 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
         errorMessage: String? = null,
         toolCallId: String? = null,
     ): LoopCheckResult = synchronized(lock) {
+        // [audit-leftover-7] This call landed; it is in history now (or
+        // exempt below), so it must not also count as in flight.
+        if (toolCallId != null) pending.remove(toolCallId)
         // [T-loop-reminder-scheduled-exempt] A scheduled fire's call is its
         // expected repeat (the poll it exists to run): not counted, so fire
         // after fire of the same command never adds up to a loop warning.

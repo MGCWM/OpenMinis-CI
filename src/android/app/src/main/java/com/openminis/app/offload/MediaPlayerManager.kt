@@ -136,8 +136,9 @@ object MediaPlayerManager {
         autoStart: Boolean = true,
     ): String? {
         synchronized(sessions) { sessions.remove(sessionId) }?.let { releaseSession(it) }
+        var player: MediaPlayer? = null
         return try {
-            val player = MediaPlayer()
+            player = MediaPlayer()
             val session = Session(
                 player = player,
                 filePath = filePath,
@@ -177,6 +178,9 @@ object MediaPlayerManager {
             bump()
             null
         } catch (e: Exception) {
+            // setDataSource/prepare/start threw: the player never reached
+            // the sessions map, so nothing else would ever release it.
+            runCatching { player?.release() }
             Log.e(TAG, "Failed to play $filePath", e)
             e.message ?: e.javaClass.simpleName
         }
@@ -364,13 +368,14 @@ object MediaPlayerManager {
     private fun releaseSession(session: Session) {
         try {
             if (session.state == PlayerState.PLAYING || session.state == PlayerState.PAUSED) {
-                session.player.stop()
+                runCatching { session.player.stop() }
             }
-            session.player.setSurface(null)
-            session.player.release()
+            runCatching { session.player.setSurface(null) }
+        } finally {
+            // release() must run even when stop()/setSurface() throw, or the
+            // native player leaks with no owner left to retry.
+            runCatching { session.player.release() }
             session.state = PlayerState.STOPPED
-        } catch (e: Exception) {
-            Log.w(TAG, "Error releasing player: ${e.message}")
         }
     }
 

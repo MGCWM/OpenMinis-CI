@@ -4036,11 +4036,16 @@ private fun RenderMdAudio(block: MdBlock.Audio) {
     val filename = remember(block.url) { filenameFromMdUrl(block.url) }
 
     val player = remember(file?.absolutePath) {
-        if (file == null) null else try {
-            MediaPlayer().apply { setDataSource(file.absolutePath); prepare() }
-        } catch (t: Throwable) {
-            android.util.Log.w("MdStream", "audio prepare failed: ${t.message}")
-            null
+        if (file == null) null else {
+            val mp = MediaPlayer()
+            try {
+                mp.apply { setDataSource(file.absolutePath); prepare() }
+            } catch (t: Throwable) {
+                // A failed prepare leaves no owner to release the player.
+                runCatching { mp.release() }
+                android.util.Log.w("MdStream", "audio prepare failed: ${t.message}")
+                null
+            }
         }
     }
     DisposableEffect(player) {

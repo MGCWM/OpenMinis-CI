@@ -44,6 +44,35 @@ type DNSQuerier interface {
 
 const dnsTimeout = 5 * time.Second
 
+// maxDNSInFlight bounds concurrent intercepted-DNS answers. Each query
+// otherwise spawns a goroutine holding a socket for up to dnsTimeout, so a
+// guest flooding queries (or a resolver retry storm against a dead
+// upstream) grew goroutines and sockets without bound. Excess queries are
+// dropped, as a lost UDP datagram would be: the client retries. 128 is far
+// above a real resolver's burst (glibc issues a handful in parallel).
+const maxDNSInFlight = 128
+
+// tryDNS claims one in-flight slot, or reports the bound reached. The
+// returned release must be called when the answer is done.
+func (h *Hub) tryDNS() (release func(), ok bool) {
+	h.mu.Lock()
+	if h.dnsSem == nil { // a Hub not built by New (tests)
+		h.dnsSem = make(chan struct{}, maxDNSInFlight)
+	}
+	sem := h.dnsSem
+	h.mu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	default:
+		h.udp.dnsFailures.Add(1)
+		if h.failLog.allow("dns|inflight-limit") {
+			h.logf("[Net][DNS] dropped a query: %d already in flight", maxDNSInFlight)
+		}
+		return nil, false
+	}
+}
+
 // dnsQuestion returns the first question's name (lower case, without the
 // final dot) and type, or "" for something that is not a query.
 func dnsQuestion(msg []byte) (string, dnsmessage.Type) {

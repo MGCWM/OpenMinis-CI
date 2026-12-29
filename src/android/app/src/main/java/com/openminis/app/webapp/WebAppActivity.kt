@@ -540,6 +540,9 @@ class WebAppActivity : ComponentActivity() {
                 val host = url.host?.lowercase()
                 if (scheme == "https" && host == ASSET_LOADER_HOST) return false
                 if (scheme == "about") return false
+                // [leftover] Subframe external loads stay blocked (sandbox),
+                // but silently — an iframe must not toast at the user.
+                if (!request.isForMainFrame) return true
                 AppLogger.info(logTag, "Blocked external navigation: $url")
                 Toast.makeText(
                     this@WebAppActivity,

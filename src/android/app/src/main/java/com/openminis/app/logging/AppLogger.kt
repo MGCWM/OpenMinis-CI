@@ -25,8 +25,12 @@ object AppLogger {
     // (d83bc894). The previous 14 came from the March parity-scaffolding
     // batch with no recorded rationale — plain historical drift, not intent.
     private const val MAX_AGE_DAYS = 15
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-    private val timestampFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    // SimpleDateFormat is not thread-safe and log() formats outside the
+    // appendLine monitor, so each thread gets its own instances.
+    private val dateFormatLocal = ThreadLocal.withInitial { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+    private val timestampFormatLocal = ThreadLocal.withInitial { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
+    private val dateFormat: SimpleDateFormat get() = dateFormatLocal.get()!!
+    private val timestampFormat: SimpleDateFormat get() = timestampFormatLocal.get()!!
 
     private const val PREF_NAME = "logging_prefs"
     private const val KEY_ENABLED = "logging_enabled"

@@ -299,9 +299,18 @@ object BackupZip {
         // one per entry — see `archive` for the GC storm the per-entry
         // allocation caused during a large restore.
         val buf = ByteArray(COPY_BUFFER_BYTES)
+        var entryCount = 0
         ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
+                // Imported package is untrusted: bound entry count, and
+                // never extract into the last of the free space (zip bomb
+                // filling the device). Legit multi-GB restores still pass
+                // while the disk actually has room.
+                if (++entryCount > 200_000) throw ZipException("Too many entries in backup package")
+                if (root.usableSpace < 256L * 1024 * 1024) {
+                    throw ZipException("Not enough free space to extract backup")
+                }
                 val out = safeResolve(root, entry.name)
                 if (entry.isDirectory) {
                     out.mkdirs()
@@ -348,6 +357,7 @@ object BackupZip {
         ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
+                if (out.size >= 200_000) throw ZipException("Too many entries in backup package")
                 out.add(entry.name)
                 zis.closeEntry()
             }

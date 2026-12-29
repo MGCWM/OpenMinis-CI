@@ -167,6 +167,9 @@ type Hub struct {
 	udpLimit udpLimits // zero = defaults; guarded by mu
 	assocMu  sync.Mutex
 	assocs   map[*udpAssoc]struct{}
+
+	// dnsSem bounds concurrent intercepted-DNS answers (dns.go tryDNS).
+	dnsSem chan struct{}
 }
 
 func New(ts Tailnet, logf func(string, ...any)) *Hub {
@@ -176,7 +179,7 @@ func New(ts Tailnet, logf func(string, ...any)) *Hub {
 	h := &Hub{ts: ts, logf: logf, dialer: net.Dialer{Timeout: connectDeadline, KeepAlive: 30 * time.Second},
 		policyLog: newLimiter(60 * time.Second), okLog: newLimiter(60 * time.Second),
 		failLog: newLimiter(10 * time.Second), entryLog: newLimiter(10 * time.Second),
-		exits: newExitTracker()}
+		exits: newExitTracker(), dnsSem: make(chan struct{}, maxDNSInFlight)}
 	h.dialDirect = h.dialer.DialContext
 	return h
 }

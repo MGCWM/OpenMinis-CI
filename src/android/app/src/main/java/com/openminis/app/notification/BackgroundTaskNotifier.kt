@@ -10,6 +10,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.openminis.app.MainActivity
 import com.openminis.app.R
 import com.openminis.app.data.repository.BackgroundSettingsRepository
 import com.openminis.app.data.repository.ChatRepository
@@ -143,7 +144,10 @@ class BackgroundTaskNotifier(
         }
 
         val deepLink = Uri.parse("minis://session/$sessionId")
-        val launchIntent = Intent(Intent.ACTION_VIEW, deepLink).apply {
+        // Explicit component: an implicit minis:// VIEW intent can be
+        // claimed by any app registering the scheme, hijacking the tap
+        // (and the session id) away from Minis.
+        val launchIntent = Intent(Intent.ACTION_VIEW, deepLink, context, MainActivity::class.java).apply {
             // FLAG_ACTIVITY_NEW_TASK because we're posting from a
             // background scope without an Activity context.
             // FLAG_ACTIVITY_CLEAR_TOP so MainActivity (singleTask) reuses

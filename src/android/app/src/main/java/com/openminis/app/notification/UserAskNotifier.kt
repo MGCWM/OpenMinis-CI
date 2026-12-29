@@ -13,6 +13,7 @@ import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.openminis.app.MainActivity
 import com.openminis.app.R
 import com.openminis.app.agent.userask.PendingAsk
 import com.openminis.app.agent.userask.UserAskCenter
@@ -329,7 +330,9 @@ object UserAskNotifier {
 
     /** Opens the chat (the card is its newest message), like the task-finished notification. */
     private fun openChat(ask: PendingAsk): PendingIntent {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("minis://session/${ask.sessionId}"))
+        // Explicit component, as in BackgroundTaskNotifier: an implicit
+        // minis:// VIEW intent is hijackable by any app registering the scheme.
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("minis://session/${ask.sessionId}"), app, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         return PendingIntent.getActivity(
             app, "open/${ask.requestId}".hashCode(), intent,

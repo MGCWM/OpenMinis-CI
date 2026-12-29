@@ -796,6 +796,12 @@ private fun HtmlPreview(item: FileItem) {
                 post { loadUrl(targetUrl) }
             }
         },
+        // [leftover] Same leak as KaTeXView had: no onRelease meant the
+        // WebView was never destroy()ed when the preview left composition.
+        onRelease = { wv ->
+            runCatching { wv.stopLoading() }
+            runCatching { wv.destroy() }
+        },
     )
 }
 

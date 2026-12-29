@@ -319,7 +319,12 @@ func (a *udpAssoc) readRelay() {
 		data := append([]byte(nil), payload...)
 		hdr := append([]byte(nil), buf[:n-len(payload)]...)
 		if a.dns {
-			go a.h.answerUDPDNS(a, dst, hdr, data)
+			if release, ok := a.h.tryDNS(); ok {
+				go func() {
+					defer release()
+					a.h.answerUDPDNS(a, dst, hdr, data)
+				}()
+			}
 			continue
 		}
 		a.forward(dst, host, hdr, data)

@@ -46,6 +46,13 @@ import (
 const (
 	xmapWait      = 3 * time.Second  // how long a connection waits for its destination file
 	xmapStaleFile = 10 * time.Second // files older than this are swept
+	// xmapFreshEpsilon: a destination file may be written just before the
+	// accept that pairs with it (proot writes once connect() has a local
+	// port; the accept can lag the handshake), but a file older than this
+	// before the accept belongs to an earlier connection whose local port
+	// was reused - reading it would route this connection to that one's
+	// destination.
+	xmapFreshEpsilon = time.Second
 )
 
 // XMap is the listener behind proot's xnet extension.
@@ -174,11 +181,11 @@ func (x *XMap) serve(ln net.Listener) {
 		if err != nil {
 			return
 		}
-		go x.handle(c)
+		go x.handle(c, time.Now())
 	}
 }
 
-func (x *XMap) handle(c net.Conn) {
+func (x *XMap) handle(c net.Conn, acceptedAt time.Time) {
 	defer c.Close()
 	ra, ok := c.RemoteAddr().(*net.TCPAddr)
 	if !ok || !ra.IP.IsLoopback() {
@@ -186,7 +193,7 @@ func (x *XMap) handle(c net.Conn) {
 		return
 	}
 	id := fmt.Sprintf("m%04x", x.seq.Add(1)&0xffff)
-	dest, err := x.destination(c, ra.Port)
+	dest, err := x.destination(c, ra.Port, acceptedAt)
 	if err == errXMapProbe {
 		return // proot's liveness probe: connected and closed, nothing to route
 	}
@@ -241,29 +248,78 @@ type xmapDest struct {
 	dns            bool
 }
 
-// destination waits for proot's file for this local port, reads and removes
-// it. A peer that closes without sending anything while no file exists is
-// proot's liveness probe, not a lost destination (errXMapProbe).
-func (x *XMap) destination(c net.Conn, localPort int) (xmapDest, error) {
+// destination waits for proot's file for this local port, claims, reads and
+// removes it. A peer that closes without sending anything while no file
+// exists is proot's liveness probe, not a lost destination (errXMapProbe).
+//
+// The file is claimed by renaming it aside first: the same local port can
+// be live on the IPv4 and IPv6 listeners at once (and reused by a later
+// connection), and two handlers reading the one path could both take the
+// same destination. A claimed file older than the accept (beyond
+// xmapFreshEpsilon) is a previous connection's leftover - its handler
+// timed out or never claimed it and the port came back - so it is dropped
+// and the wait continues for this connection's own file. An unparseable
+// file is likewise dropped and waited out (a half-written file, or the
+// other listener's claim raced the write); the parse error is reported if
+// nothing usable arrives before the deadline.
+func (x *XMap) destination(c net.Conn, localPort int, acceptedAt time.Time) (xmapDest, error) {
 	path := filepath.Join(x.dir, strconv.Itoa(localPort))
+	claimed := fmt.Sprintf("%s.claim-%d", path, x.seq.Add(1))
 	deadline := time.Now().Add(xmapWait)
 	wait := 2 * time.Millisecond
+	var lastErr error
 	for {
-		data, rerr := os.ReadFile(path)
-		if rerr == nil {
-			os.Remove(path)
-			return parseXMapFile(string(data))
+		if err := os.Rename(path, claimed); err == nil {
+			info, serr := os.Stat(claimed)
+			if serr == nil && info.ModTime().Before(acceptedAt.Add(-xmapFreshEpsilon)) {
+				// Stale: an earlier connection's destination on a reused port.
+				os.Remove(claimed)
+			} else if dest, perr := readClaimed(path, claimed); perr == nil {
+				return dest, nil
+			} else {
+				lastErr = perr
+			}
 		}
 		if peerClosedWithoutData(c) {
 			return xmapDest{}, errXMapProbe
 		}
 		if time.Now().After(deadline) {
+			if lastErr != nil {
+				return xmapDest{}, lastErr
+			}
 			return xmapDest{}, fmt.Errorf("no destination written within %v", xmapWait)
 		}
 		time.Sleep(wait)
 		if wait < 50*time.Millisecond {
 			wait *= 2
 		}
+	}
+}
+
+// readClaimed reads a claimed destination file, tolerating a writer caught
+// mid-write: proot may create the file and write it in two steps, and the
+// claim rename can land between them (the writer's fd follows the inode to
+// the claimed name, so re-reading sees the content arrive). If a new file
+// appears at the original path instead, that is the real destination and
+// the claimed husk is dropped so the caller claims the new one.
+func readClaimed(path, claimed string) (xmapDest, error) {
+	defer os.Remove(claimed)
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for {
+		data, err := os.ReadFile(claimed)
+		if err == nil {
+			if dest, perr := parseXMapFile(string(data)); perr == nil {
+				return dest, nil
+			} else if time.Now().After(deadline) {
+				return xmapDest{}, perr
+			}
+		} else if time.Now().After(deadline) {
+			return xmapDest{}, err
+		}
+		if _, err := os.Stat(path); err == nil {
+			return xmapDest{}, fmt.Errorf("destination file replaced while claiming")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

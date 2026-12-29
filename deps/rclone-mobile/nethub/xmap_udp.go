@@ -54,6 +54,16 @@ type xudpSession struct {
 	conn   net.Conn // to the destination; nil for dns
 	idle   time.Duration
 
+	// fileMod/fileSize stamp the destination file this session was opened
+	// from. Sessions are keyed by local port alone, and a port outlives
+	// its socket in this map (idle time) while the kernel hands it to a
+	// new socket - or the same socket connect()s elsewhere and proot
+	// rewrites the file. Either way the stamp changes (or the file goes,
+	// when proot sees the socket close) and the session must not keep
+	// sending to the old destination. Guarded by x.umu.
+	fileMod  time.Time
+	fileSize int64
+
 	lastUsed atomic.Int64 // unix nano
 	closed   atomic.Bool
 }
@@ -92,7 +102,12 @@ func (x *XMap) serveUDP(ln *net.UDPConn, stop chan struct{}) {
 		c.sent.Add(1)
 		if s.dest.dns {
 			c.dns.Add(1)
-			go s.answer(ln, data)
+			if release, ok := x.hub.tryDNS(); ok {
+				go func() {
+					defer release()
+					s.answer(ln, data)
+				}()
+			}
 			continue
 		}
 		if _, err := s.conn.Write(data); err != nil && x.hub.failLog.allow("xudp-write|"+s.dest.addr) {
@@ -105,14 +120,14 @@ func (x *XMap) serveUDP(ln *net.UDPConn, stop chan struct{}) {
 // destination file; nil (datagram dropped) when there is none.
 func (x *XMap) session(src *net.UDPAddr) *xudpSession {
 	x.umu.Lock()
-	if s := x.sessions[src.Port]; s != nil && !s.closed.Load() {
-		x.umu.Unlock()
+	s := x.sessions[src.Port]
+	x.umu.Unlock()
+	if s != nil && !s.closed.Load() && x.sessionCurrent(s) {
 		return s
 	}
-	x.umu.Unlock()
 
 	c := x.ucount()
-	dest, err := x.udpDestination(src.Port)
+	dest, mod, size, err := x.udpDestination(src.Port)
 	if err != nil {
 		c.unmapped.Add(1)
 		if x.hub.entryLog.allow("xudp-unmapped") {
@@ -124,7 +139,8 @@ func (x *XMap) session(src *net.UDPAddr) *xudpSession {
 	if dest.clientID != "" {
 		id += "~" + dest.clientID
 	}
-	s := &xudpSession{x: x, id: id, port: src.Port, client: src, dest: dest, idle: udpIdle}
+	s = &xudpSession{x: x, id: id, port: src.Port, client: src, dest: dest, idle: udpIdle,
+		fileMod: mod, fileSize: size}
 	if l := x.hub.udpLimits(); l.idle > 0 {
 		s.idle = l.idle
 	}
@@ -178,19 +194,76 @@ func (x *XMap) session(src *net.UDPAddr) *xudpSession {
 	return s
 }
 
+// sessionCurrent reports whether s still matches the destination file for
+// its port. A vanished file (proot removed it when the guest socket
+// closed) or one now naming a different destination means the port was
+// reused or re-connected: s is evicted and closed so the caller opens a
+// fresh session instead of sending to the old destination. A rewritten
+// file naming the same destination just re-stamps s. The stat per
+// datagram is the price of keying sessions by port alone.
+func (x *XMap) sessionCurrent(s *xudpSession) bool {
+	path := filepath.Join(x.dir, "u"+strconv.Itoa(s.port))
+	info, err := os.Stat(path)
+	if err != nil {
+		x.evictSession(s, "destination file gone (port reused)")
+		return false
+	}
+	x.umu.Lock()
+	same := info.ModTime().Equal(s.fileMod) && info.Size() == s.fileSize
+	x.umu.Unlock()
+	if same {
+		return true
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		x.evictSession(s, "destination file gone (port reused)")
+		return false
+	}
+	dest, err := parseXMapFile(string(data))
+	if err != nil {
+		// Mid-rewrite: keep s for this datagram; the next one re-checks.
+		return true
+	}
+	if dest == s.dest {
+		x.umu.Lock()
+		s.fileMod, s.fileSize = info.ModTime(), info.Size()
+		x.umu.Unlock()
+		return true
+	}
+	x.evictSession(s, "destination changed (port reused)")
+	return false
+}
+
+// evictSession removes s from the map (only if it is still the mapped
+// session for its port) and closes it.
+func (x *XMap) evictSession(s *xudpSession, reason string) {
+	x.umu.Lock()
+	mapped := x.sessions[s.port] == s
+	if mapped {
+		delete(x.sessions, s.port)
+	}
+	x.umu.Unlock()
+	if mapped {
+		s.close(reason)
+	}
+}
+
 // udpDestination reads (and keeps: the socket may send many datagrams, and
-// again after its session went idle) the file proot wrote for this port.
-func (x *XMap) udpDestination(port int) (xmapDest, error) {
+// again after its session went idle) the file proot wrote for this port,
+// with the file's stamp for sessionCurrent.
+func (x *XMap) udpDestination(port int) (xmapDest, time.Time, int64, error) {
 	path := filepath.Join(x.dir, "u"+strconv.Itoa(port))
 	deadline := time.Now().Add(xudpFileWait)
 	wait := 2 * time.Millisecond
 	for {
-		data, err := os.ReadFile(path)
-		if err == nil {
-			return parseXMapFile(string(data))
+		if info, err := os.Stat(path); err == nil {
+			if data, err := os.ReadFile(path); err == nil {
+				dest, err := parseXMapFile(string(data))
+				return dest, info.ModTime(), info.Size(), err
+			}
 		}
 		if time.Now().After(deadline) {
-			return xmapDest{}, fmt.Errorf("no destination file")
+			return xmapDest{}, time.Time{}, 0, fmt.Errorf("no destination file")
 		}
 		time.Sleep(wait)
 		if wait < 50*time.Millisecond {

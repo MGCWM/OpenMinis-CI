@@ -930,9 +930,16 @@ private fun MinisAudioBlock(block: MarkdownParser.Block.Audio) {
 
     // Dedicated MediaPlayer per card. Released on DisposableEffect dispose.
     val player = remember(file?.absolutePath) {
-        if (file == null) null else try {
-            MediaPlayer().apply { setDataSource(file.absolutePath); prepare() }
-        } catch (_: Throwable) { null }
+        if (file == null) null else {
+            val mp = MediaPlayer()
+            try {
+                mp.apply { setDataSource(file.absolutePath); prepare() }
+            } catch (_: Throwable) {
+                // A failed prepare leaves no owner to release the player.
+                runCatching { mp.release() }
+                null
+            }
+        }
     }
     DisposableEffect(player) {
         onDispose { try { player?.release() } catch (_: Throwable) {} }

@@ -35,9 +35,18 @@ import (
 )
 
 var (
+	// mu guards srv/socks snapshots only and is never held across a
+	// blocking call: Dial, QueryDNS and the status readers take it on
+	// every connection/query, so holding it through Server.Start or
+	// Close (seconds, while the node comes up or tears down) stalled
+	// unrelated dials behind the lifecycle operation.
 	mu    sync.Mutex
 	srv   *ts.Server
 	socks net.Listener
+
+	// lifeMu serializes Start/Stop/ListenSocks against each other while
+	// they do their blocking work outside mu.
+	lifeMu sync.Mutex
 
 	logMu   sync.Mutex
 	logSink func(string)
@@ -130,9 +139,12 @@ func SetDefaultRouteInterface(ifName string) {
 // Start brings the node up. authKey may be empty: the node then waits for an
 // interactive login and Status reports the AuthURL. stateDir must exist.
 func Start(authKey, hostname, stateDir string) error {
+	lifeMu.Lock()
+	defer lifeMu.Unlock()
 	mu.Lock()
-	defer mu.Unlock()
-	if srv != nil {
+	running := srv != nil
+	mu.Unlock()
+	if running {
 		return nil
 	}
 	// Never upload logs (logpolicy then uses a no-op transport); envknob
@@ -167,7 +179,9 @@ func Start(authKey, hostname, stateDir string) error {
 			time.Since(t0).Milliseconds(), hostname, err)
 		return err
 	}
+	mu.Lock()
 	srv = s
+	mu.Unlock()
 	invalidateRouteCache()
 	logf("[Net][TS] started in %dms hostname=%s authKey=%s", time.Since(t0).Milliseconds(), hostname,
 		map[bool]string{true: "provided", false: "none"}[authKey != ""])
@@ -177,17 +191,21 @@ func Start(authKey, hostname, stateDir string) error {
 // Stop closes the SOCKS listener (if any) and the node. The state file stays,
 // so the next Start logs back in without the user.
 func Stop() error {
+	lifeMu.Lock()
+	defer lifeMu.Unlock()
+	// Detach first: Dial/QueryDNS snapshot nil and fail fast instead of
+	// queueing behind Close, and nothing can grab the closing server.
 	mu.Lock()
-	defer mu.Unlock()
-	if socks != nil {
-		socks.Close()
-		socks = nil
+	ln, s := socks, srv
+	socks, srv = nil, nil
+	mu.Unlock()
+	if ln != nil {
+		ln.Close()
 	}
-	if srv == nil {
+	if s == nil {
 		return nil
 	}
-	err := srv.Close()
-	srv = nil
+	err := s.Close()
 	invalidateRouteCache()
 	logf("[Net][TS] stopped")
 	return err
@@ -460,27 +478,31 @@ type socksJSON struct {
 // dials through the tailnet. It always requires username/password auth; the
 // credentials are generated here and returned with the bound address.
 func ListenSocks(addr string) (string, error) {
+	lifeMu.Lock()
+	defer lifeMu.Unlock()
 	mu.Lock()
-	defer mu.Unlock()
-	if srv == nil {
+	s, existing := srv, socks
+	mu.Unlock()
+	if s == nil {
 		return "", errors.New("tsnet: not started")
 	}
-	if socks != nil {
-		return "", fmt.Errorf("tsnet: SOCKS already listening on %s", socks.Addr())
+	if existing != nil {
+		return "", fmt.Errorf("tsnet: SOCKS already listening on %s", existing.Addr())
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return "", err
 	}
 	creds := socksJSON{Addr: ln.Addr().String(), Username: "minis", Password: randomHex(16)}
-	s := srv
 	server := &socks5.Server{
 		Logf:     func(string, ...any) {},
 		Dialer:   s.Dial,
 		Username: creds.Username,
 		Password: creds.Password,
 	}
+	mu.Lock()
 	socks = ln
+	mu.Unlock()
 	go server.Serve(ln)
 	return marshal(creds), nil
 }

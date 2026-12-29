@@ -1017,9 +1017,10 @@ class ReadAloudPlayer(context: Context) {
     private fun releasePlayer() {
         playerBoost?.release()
         playerBoost = null
-        player?.runCatching {
-            if (isPlaying) stop()
-            release()
+        player?.let { p ->
+            // release() even when stop() throws, or the player leaks.
+            runCatching { if (p.isPlaying) p.stop() }
+            runCatching { p.release() }
         }
         player = null
     }

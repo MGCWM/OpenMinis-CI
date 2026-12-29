@@ -1004,6 +1004,13 @@ class BrowserUseManager(
                 detail: android.webkit.RenderProcessGoneDetail?,
             ): Boolean {
                 isRendererDead = true
+                // [leftover] Hand the Google-auth borrow back NOW, not at
+                // pool dispose/rebuild: a dead tab may sit in the pool
+                // until the next action, and until then its owner kept
+                // the process-wide proxy override pinned (route changes
+                // swallowed). end is idempotent; dispose re-ending is a
+                // no-op.
+                WebViewNetworkProxy.endGoogleAuthOverride(borrowToken)
                 return com.openminis.app.ui.webview.WebViewRenderProcess
                     .handle("BrowserUseManager", detail)
             }
@@ -1012,6 +1019,11 @@ class BrowserUseManager(
                 view: WebView,
                 request: WebResourceRequest,
             ): Boolean {
+                // [leftover] Subframe navigations must not drive main-frame
+                // policy: an iframe hopping to a non-Google host used to
+                // END the auth borrow mid-login, and an iframe to an auth
+                // host armed it. Let subframes load untouched.
+                if (!request.isForMainFrame) return false
                 val urlStr = request.url?.toString()
                 // T234/fix26: Google permanently disallows WebView for sign-in
                 // / OAuth — but the block users actually hit here is NETWORK

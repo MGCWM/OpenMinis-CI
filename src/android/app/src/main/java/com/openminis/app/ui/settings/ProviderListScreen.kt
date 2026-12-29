@@ -37,6 +37,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,6 +77,7 @@ fun ProviderListScreen(
     val instances = config.instances
     val groupedInstances = instances.groupBy { it.providerType }
     val context = LocalContext.current
+    val importScope = rememberCoroutineScope()
 
     var showMenu by remember { mutableStateOf(false) }
     // [T-android-swipe-row-actions] Pending swipe-delete target. Held here
@@ -92,6 +96,14 @@ fun ProviderListScreen(
         val looksLikeZip = mime == "application/zip" ||
             mime == "application/x-zip-compressed" ||
             name.lowercase().endsWith(".zip")
+        // Extraction + file reads are unbounded IO on an untrusted file:
+        // never on the main thread (was: ANR / OOM from the picker callback).
+        importScope.launch(Dispatchers.IO) {
+        fun toast(msg: String) {
+            importScope.launch(Dispatchers.Main) {
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
         try {
             if (looksLikeZip) {
                 val toastFailed = context.getString(R.string.import_zip_extract_failed)
@@ -100,26 +112,41 @@ fun ProviderListScreen(
                     context = context,
                     uri = uri,
                     onImportSingle = { jsonStr -> providerRepository.importInstanceJSON(jsonStr) },
-                    onExtractFailed = { Toast.makeText(context, toastFailed, Toast.LENGTH_SHORT).show() },
-                    onNoSupported = { Toast.makeText(context, toastNoSupported, Toast.LENGTH_SHORT).show() },
+                    onExtractFailed = { toast(toastFailed) },
+                    onNoSupported = { toast(toastNoSupported) },
                     onSummary = { ok, total ->
-                        val msg = context.getString(R.string.import_zip_summary, ok, total)
-                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        toast(context.getString(R.string.import_zip_summary, ok, total))
                     },
                 )
             } else {
-                val jsonStr = context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
+                val jsonStr = context.contentResolver.openInputStream(uri)?.use { input ->
+                    // Bounded read: provider JSON is small; never buffer an
+                    // arbitrarily large picked file whole.
+                    val cap = 8 * 1024 * 1024
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(64 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(chunk)
+                        if (n < 0) break
+                        total += n
+                        if (total > cap) break
+                        buf.write(chunk, 0, n)
+                    }
+                    if (total > cap) null else String(buf.toByteArray(), Charsets.UTF_8)
+                }
                 if (jsonStr != null) {
                     val label = providerRepository.importInstanceJSON(jsonStr)
                     if (label != null) {
-                        Toast.makeText(context, "Imported provider \"$label\"", Toast.LENGTH_SHORT).show()
+                        toast("Imported provider \"$label\"")
                     } else {
-                        Toast.makeText(context, "Invalid provider configuration file", Toast.LENGTH_SHORT).show()
+                        toast("Invalid provider configuration file")
                     }
                 }
             }
         } catch (e: Exception) {
-            Toast.makeText(context, "Failed to read file", Toast.LENGTH_SHORT).show()
+            toast("Failed to read file")
+        }
         }
     }
 

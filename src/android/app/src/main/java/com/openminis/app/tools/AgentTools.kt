@@ -243,7 +243,7 @@ object AgentTools {
             "hard_reload" to AgentToolParam("boolean", "For navigate: clear the browser's memory and disk cache first and load the page and all its CSS/JS/images fresh, bypassing every cache (cookies and site storage are kept). minis:// pages and re-navigating to the current URL already skip the cache; use this when an http(s) page still looks stale."),
         ),
         required = listOf("tool_title", "action"),
-        propertyOrdering = listOf("tool_title", "action", "tab_id", "url", "selector", "text", "coordinate_x", "coordinate_y", "direction", "amount", "scroll_count", "item_selector", "script", "user_agent", "max_depth", "keywords", "fuzzy", "cookies", "files", "log_level", "filter", "gesture", "to_x", "to_y", "key", "scale", "index", "method", "body", "headers", "fields", "submit", "full", "offset", "limit", "probe_url", "probe_expect", "timeout", "viewport_width", "viewport_height", "reset", "full_page", "id", "hard_reload"),
+        propertyOrdering = listOf("tool_title", "action", "tab_id", "url", "selector", "text", "coordinate_x", "coordinate_y", "direction", "amount", "scroll_count", "item_selector", "script", "user_agent", "max_depth", "keywords", "fuzzy", "cookies", "files", "log_level", "filter", "gesture", "to_x", "to_y", "key", "scale", "index", "method", "body", "headers", "fields", "submit", "full", "script_file", "hold_minutes", "offset", "limit", "probe_url", "probe_expect", "timeout", "viewport_width", "viewport_height", "reset", "full_page", "id", "hard_reload"),
     )
 
     // Aligned with iOS AIChatViewModel.swift:5059-5067

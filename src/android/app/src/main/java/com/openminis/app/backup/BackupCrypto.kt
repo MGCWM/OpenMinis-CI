@@ -128,6 +128,12 @@ object BackupCrypto {
         return when (kdf.alg) {
             "pbkdf2-hmac-sha256" -> {
                 val iterations = kdf.iterations ?: PBKDF2_ITERATIONS
+                // Manifest is attacker-controlled on import: an unbounded
+                // iteration count (or salt) hangs/OOMs restore before any
+                // passphrase check can fail. Own packages use 600k/16B.
+                if (iterations !in 1..5_000_000 || salt.size !in 8..64) {
+                    throw CorruptMemberException("manifest.encryption.kdf")
+                }
                 Keys(pbkdf2(passphrase, salt, iterations))
             }
             // "argon2id" would come from a future build that vendors Argon2;

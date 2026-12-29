@@ -149,12 +149,15 @@ func (p *prefixConn) Read(b []byte) (int, error) {
 	return p.Conn.Read(b)
 }
 
-// CloseWrite keeps half-close working for relays (pipe in socks.go).
+// CloseWrite keeps half-close working for relays (pipe in socks.go). A
+// wrapped conn without one reports an error instead of closing outright:
+// pipe then lets the other direction drain for a grace period rather than
+// truncating it.
 func (p *prefixConn) CloseWrite() error {
 	if cw, ok := p.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
 	}
-	return p.Conn.Close()
+	return fmtErr("prefixConn: underlying connection cannot half-close")
 }
 
 var timeZero time.Time

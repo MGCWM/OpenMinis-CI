@@ -319,19 +319,44 @@ func containsAny(s string, subs ...string) bool {
 	return false
 }
 
+// pipeGrace bounds how long the surviving direction of a relay may keep
+// draining after the other direction ended but its destination cannot
+// half-close. A var so tests can shrink it.
+var pipeGrace = 30 * time.Second
+
+// pipe relays both ways until both directions end. A direction that ends
+// half-closes its destination so the peer sees EOF while the reply can
+// still flow back. A destination without CloseWrite (a wrapped conn whose
+// only shutdown is Close) must not be closed on the spot: that truncates
+// whatever the peer was still sending back after a half-close - the
+// classic "request, shutdown(WR), read the whole response" client got a
+// cut response. Instead the surviving direction gets pipeGrace to drain,
+// then both are closed so a peer waiting for EOF to answer cannot hang
+// the relay forever.
 func pipe(a, b net.Conn) {
-	done := make(chan struct{}, 2)
+	done := make(chan bool, 2) // true: that direction half-closed cleanly
 	cp := func(dst, src net.Conn) {
 		io.Copy(dst, src)
-		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
-			tc.CloseWrite()
-		} else {
-			dst.Close()
+		if tc, ok := dst.(interface{ CloseWrite() error }); ok && tc.CloseWrite() == nil {
+			done <- true
+			return
 		}
-		done <- struct{}{}
+		done <- false
 	}
 	go cp(a, b)
 	go cp(b, a)
-	<-done
-	<-done
+	if clean := <-done; clean {
+		<-done
+		return
+	}
+	// One side could not half-close: let the other drain for a while.
+	timer := time.NewTimer(pipeGrace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		a.Close()
+		b.Close()
+		<-done
+	}
 }

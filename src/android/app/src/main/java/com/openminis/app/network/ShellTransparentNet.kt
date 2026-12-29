@@ -95,10 +95,40 @@ object ShellTransparentNet {
         }
     }
 
+    // Coalescing state for sync(): guarded by syncLock. A burst of callers
+    // (network callbacks fire in flurries, every runtime publish syncs) must
+    // not queue one full syncNow - a Go hookRoutes call plus a routes-file
+    // check - per call behind each other; the queued syncs would run stale,
+    // one after another, and awaitIdle would wait for all of them. Instead
+    // at most one sync runs and at most one more is owed, carrying the
+    // latest reason; the owed one reads the then-current snapshot, so no
+    // state is lost by merging.
+    private val syncLock = Any()
+    private var syncQueued = false
+    private var pendingReason: String? = null
+
     /** Recompute the routes file (on a background thread; callers just call it). */
     fun sync(reason: String) {
         if (routesPath == null) return
-        worker.execute { runCatching { syncNow(reason) }.onFailure { off("sync failed: ${it.message}") } }
+        synchronized(syncLock) {
+            if (syncQueued) {
+                pendingReason = reason
+                return
+            }
+            syncQueued = true
+        }
+        worker.execute {
+            var next: String? = reason
+            while (next != null) {
+                val current = next
+                runCatching { syncNow(current) }.onFailure { off("sync failed: ${it.message}") }
+                synchronized(syncLock) {
+                    next = pendingReason
+                    pendingReason = null
+                    if (next == null) syncQueued = false
+                }
+            }
+        }
     }
 
     /** Tests and the debug RPC: wait for queued syncs. */

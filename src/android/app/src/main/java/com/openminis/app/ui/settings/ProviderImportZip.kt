@@ -25,6 +25,11 @@ import java.util.zip.ZipInputStream
 internal object ProviderImportZip {
 
     private const val TAG = "ProviderImportZip"
+    // Provider configs are small JSON/txt: bound the untrusted zip so a
+    // bomb cannot fill cache or OOM on readText.
+    private const val MAX_ENTRIES = 512
+    private const val MAX_ENTRY_BYTES = 8L * 1024 * 1024
+    private const val MAX_TOTAL_BYTES = 32L * 1024 * 1024
     private val SUPPORTED_EXTS = setOf("json", "txt")
 
     /**
@@ -80,9 +85,12 @@ internal object ProviderImportZip {
                 return
             }
             try {
+                var entryCount = 0
+                var totalBytes = 0L
                 ZipInputStream(input.buffered()).use { zin ->
                     while (true) {
                         val entry = zin.nextEntry ?: break
+                        if (++entryCount > MAX_ENTRIES) throw IOException("too many entries in import zip")
                         try {
                             if (entry.isDirectory) continue
                             val rawName = entry.name
@@ -96,7 +104,19 @@ internal object ProviderImportZip {
                                 continue
                             }
                             target.parentFile?.mkdirs()
-                            target.outputStream().use { out -> zin.copyTo(out) }
+                            target.outputStream().use { out ->
+                                val buf = ByteArray(64 * 1024)
+                                var entryBytes = 0L
+                                while (true) {
+                                    val n = zin.read(buf)
+                                    if (n < 0) break
+                                    entryBytes += n; totalBytes += n
+                                    if (entryBytes > MAX_ENTRY_BYTES || totalBytes > MAX_TOTAL_BYTES) {
+                                        throw IOException("import zip entry too large")
+                                    }
+                                    out.write(buf, 0, n)
+                                }
+                            }
                         } finally {
                             zin.closeEntry()
                         }
@@ -122,6 +142,7 @@ internal object ProviderImportZip {
             var ok = 0
             for (file in candidates) {
                 try {
+                    if (file.length() > MAX_ENTRY_BYTES) continue
                     val content = file.readText()
                     val label = onImportSingle(content)
                     if (label != null) ok += 1

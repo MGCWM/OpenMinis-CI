@@ -170,6 +170,8 @@ fun MinisSkillsBrowserScreen(
                             }
 
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                // [leftover] Main-frame only (see WebViewHolder).
+                                if (request?.isForMainFrame != true) return false
                                 val ctx = view?.context ?: return false
                                 val urlStr = request?.url?.toString()
                                 // T234: Google permanently disallows WebView
@@ -202,6 +204,14 @@ fun MinisSkillsBrowserScreen(
 
                         loadUrl("https://github.com/OpenMinis/MinisSkills")
                     }.also { webViewRef = it }
+                },
+                // [leftover] Leaving composition dropped the reference but
+                // never destroyed the WebView; renderer state is native
+                // memory reclaimed only on destroy().
+                onRelease = { wv ->
+                    if (webViewRef === wv) webViewRef = null
+                    runCatching { wv.stopLoading() }
+                    runCatching { wv.destroy() }
                 },
                 modifier = Modifier.fillMaxSize(),
             )

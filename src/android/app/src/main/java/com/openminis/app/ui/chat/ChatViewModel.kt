@@ -2020,6 +2020,18 @@ class ChatViewModel(
             append(hist.lastOrNull()?.content?.length ?: 0)
             append('|')
             append(contextFixedTokens).append('|')
+            // [audit-leftover-2] Dimensions the estimate also depends on but
+            // the old signature could not see: session, model + learned
+            // calibration ratio, reasoning echo, compaction marker, frozen
+            // trim plan. A model switch / calibration update / trim re-plan
+            // with unchanged size+tail used to serve the stale measurement.
+            append(activeSessionId).append('|')
+            append(currentModel?.id ?: "-").append('|')
+            append(contextCalibrationRatio()).append('|')
+            append(reasoningEchoed()).append('|')
+            append(_cachedLatestMarker?.id ?: "-").append('|')
+            append(trimStateMarkerId ?: "-").append('|')
+            append(trimStateWindow ?: 0).append('|')
             // [T-android-gc-storm-fix20] Compact/revert/offload/backfill change
             // the effective view without changing any dimension above.
             append(ctxCacheEpoch)
@@ -5043,8 +5055,13 @@ class ChatViewModel(
                     }
                 }
                 if (summary.isEmpty()) {
+                    // [audit-leftover-1] Same failure exit as the catch arms:
+                    // a retry offer, not a bare notice.
                     withContext(Dispatchers.Main) {
-                        appendSystemInfo("Compaction produced no output — try again later.", "compact")
+                        _compactRetryOffer.value = CompactRetryOffer(appendSystemInfo(
+                            text = "Compaction produced no output — try again later.",
+                            iconKind = "compact",
+                        ), retryAnchorDbMessageId)
                     }
                     return@launch
                 }
@@ -5133,10 +5150,15 @@ class ChatViewModel(
                 }.onFailure {
                     Log.w(TAG, "Failed to persist compact marker: ${it.message}")
                 }.isSuccess
-                if (markerPersisted) {
-                    rollbackMarkerId = marker.id
-                    previousMarker = priorMarkerBeforeCompact
+                if (!markerPersisted) {
+                    // [audit-leftover-1] Applying the summary in memory while
+                    // the marker never landed made this session compacted
+                    // until reload silently un-compacted it. Fail the whole
+                    // attempt instead (generic catch: notice + retry offer).
+                    throw IllegalStateException("could not persist compact marker")
                 }
+                rollbackMarkerId = marker.id
+                previousMarker = priorMarkerBeforeCompact
                 _compactSummary.value = summary
                 // Keep the marker in memory so effectiveAgentHistory() can
                 // resolve the boundary on the very next outgoing turn.
@@ -5267,6 +5289,7 @@ class ChatViewModel(
                     ), retryAnchorDbMessageId)
                 }
             } catch (e: CompactIdleTimeoutException) {
+                rollbackFailedCompactMarker(rollbackMarkerId, previousMarker)
                 // [T-compact-idle-timeout] The stream stopped sending data. This
                 // is the "really stuck" case the idle timer exists to catch, and
                 // unlike the ceiling above it says something actionable: the
@@ -5284,6 +5307,13 @@ class ChatViewModel(
                     ), retryAnchorDbMessageId)
                 }
             } catch (e: CancellationException) {
+                // [audit-leftover-1] Cancel can land after the marker was
+                // persisted (e.g. during the Main-thread UI rebuild): without
+                // rollback the user is told "cancelled" while the compaction
+                // silently applied. Undo like every other failure exit.
+                withContext(NonCancellable) {
+                    rollbackFailedCompactMarker(rollbackMarkerId, previousMarker)
+                }
                 // User-initiated (cancelCompact) or scope teardown. Tell the
                 // user only if they are still around to read it; the `finally`
                 // below releases the lock either way.
@@ -9104,6 +9134,7 @@ class ChatViewModel(
 
         viewModelScope.launch {
             var streamLaunched = false
+            var userMessagePersisted = false
             try {
                 val sid = realSessionId.takeIf { it.isNotEmpty() } ?: sessionId
 
@@ -10781,7 +10812,13 @@ class ChatViewModel(
                 // [PERF-261122-01] After the frame that shows the send taken.
                 awaitFrameDrawn()
                 val gateStart = android.os.SystemClock.elapsedRealtime()
-                val action = checkContextBeforeSend()
+                // [audit-leftover-4] The check walks the full history (and
+                // may re-plan the trim over it): seconds on a big session.
+                // It was deferred past the first frame but still ran on
+                // Main, freezing the UI it had just unblocked. State it
+                // touches is StateFlow/trim-plan fields; the send claim
+                // above means no concurrent send can race it.
+                val action = withContext(Dispatchers.Default) { checkContextBeforeSend() }
                 AppLogger.info(TAG_STREAM, "[SendPerf] deferredContextGate ms=${android.os.SystemClock.elapsedRealtime() - gateStart} action=$action history=${agentHistory.size}")
                 if (action != PreSendContextAction.PROCEED) {
                     // Nothing was stored. As when the check ran up front, the
@@ -10875,6 +10912,7 @@ class ChatViewModel(
             // [FIX-261029-09] The time the model is told, stored with the prompt.
             val sentTime = userPromptSentTime(activeSessionId, trimmed)
             val persistedUser = chatRepository.appendMessage(activeSessionId, "user", userPartsJson, sentTime = sentTime)
+            userMessagePersisted = true
 
             val userMsg = ChatMessage(
                 id = persistedUser.id,
@@ -11090,6 +11128,19 @@ class ChatViewModel(
                 }
                 AppLogger.info(TAG_STREAM, "send streamJob EXIT")
             }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // [audit-leftover-3] Setup (session ensure, attachment ingest,
+                // persist, prompt build) had try/finally but no catch: a throw
+                // escaped viewModelScope uncaught, the composer was already
+                // cleared, and the user got neither error nor draft back.
+                AppLogger.error(TAG_STREAM, "send setup failed: ${e.javaClass.simpleName}: ${e.message}")
+                Log.e(TAG, "Send setup failed", e)
+                setInlineError(e.message ?: "Failed to send message")
+                if (!userMessagePersisted && !headless) {
+                    restoreDraftAfterStoppedSend(text, currentAttachments)
+                }
             } finally {
                 if (!streamLaunched) {
                     AppLogger.info(TAG_STREAM, "send _isStreaming=false (setup aborted)")
@@ -13631,7 +13682,7 @@ class ChatViewModel(
                         // the downstream tool-result join all key on the
                         // same value (matches the rename applied at start).
                         val toolCompleteId = dedupeToolCompleteId(chunk.id)
-                        android.util.Log.d("ToolChain[VM]", "[turn=$turn] ToolCallComplete id=$toolCompleteId name=${chunk.name} args=${chunk.args.toString().take(300)}")
+                        android.util.Log.d("ToolChain[VM]", "[turn=$turn] ToolCallComplete id=$toolCompleteId name=${chunk.name} argsLen=${chunk.args.toString().length}")
                         toolCalls.add(Triple(toolCompleteId, chunk.name, chunk.args))
                         // [T-android-gemini3-thoughtsig / #179] Stash the Gemini
                         // 3.x thought signature keyed by the (deduped) tool call id.
@@ -15164,6 +15215,7 @@ class ChatViewModel(
                                     updateAssistantMessage(assistantId, accumulatedText, true, allToolBlocks)
                                 }
                             }
+                            recordAuditRefusal(name, args.toString(), dispatchToolTitle)
                             toolLoopDetector.record(name, parseToolParams(args.toString()),
                                 result = null, errorMessage = modelMessage, toolCallId = id)
                             resultParts.add(AgentContentPart.ToolResult(
@@ -15204,6 +15256,7 @@ class ChatViewModel(
                                     durationMs = System.currentTimeMillis() - allToolBlocks[blockIdxBudget].startTimeMs,
                                 )
                             }
+                            recordAuditRefusal(name, argsStr, dispatchToolTitle)
                             resultParts.add(AgentContentPart.ToolResult(
                                 id = id, name = name,
                                 content = com.openminis.app.agent.jobs.SubAgentTerminationRules.BUDGET_TOOL_NOT_STARTED,
@@ -15226,7 +15279,7 @@ class ChatViewModel(
                         val precheck = if (com.openminis.app.scheduled.ScriptedToolTurn.isScriptedId(id)) {
                             com.openminis.app.agent.LoopCheckResult.NONE
                         } else {
-                            toolLoopDetector.check(name, paramsMap)
+                            toolLoopDetector.check(name, paramsMap, id)
                         }
                         if (precheck.level == Level.CRITICAL) {
                             val blockedMsg = precheck.message ?: "[LOOP BLOCKED] tool execution blocked"
@@ -15243,6 +15296,7 @@ class ChatViewModel(
                                     durationMs = elapsed,
                                 )
                             }
+                            recordAuditRefusal(name, argsStr, dispatchToolTitle)
                             // Record the blocked attempt so consecutive blocks still
                             // count toward the unknown-tool / circuit-breaker windows.
                             toolLoopDetector.record(name, paramsMap,
@@ -15315,6 +15369,7 @@ class ChatViewModel(
                                     durationMs = elapsedPre,
                                 )
                             }
+                            recordAuditRefusal(name, argsStr, dispatchToolTitle)
                             toolLoopDetector.record(
                                 toolName = name, params = paramsMap,
                                 result = null, errorMessage = modelMessage, toolCallId = id
@@ -15338,6 +15393,10 @@ class ChatViewModel(
                         // batch's boundary, so it means "stopped during this
                         // batch": do not start the call.
                         if (toolOnlyStopTurn == turnGen) {
+                            recordAuditRefusal(name, argsStr, dispatchToolTitle)
+                            // [audit-leftover-7] Checked but never recorded:
+                            // drop the loop-detector reservation.
+                            toolLoopDetector.releasePending(id)
                             AppLogger.info(TAG_STREAM, "[stop-tool] turn=$turn $name ${id.take(16)} not started: tools were stopped while it waited")
                             val blockIdxStop = allToolBlocks.indexOfFirst { it.id == id }
                             if (blockIdxStop >= 0) {
@@ -15357,7 +15416,7 @@ class ChatViewModel(
                             return@withPermit
                         }
 
-                        android.util.Log.d("ToolChain[VM]", "[turn=$turn] executeTool START name=$name args=${argsStr.take(200)}")
+                        android.util.Log.d("ToolChain[VM]", "[turn=$turn] executeTool START name=$name argsLen=${argsStr.length}")
                         // [T-stop-choice] Registered so "Stop Current Tool Only"
                         // can end this call alone. A shell is not cancelled but
                         // has its process group killed, so it returns with its
@@ -15820,6 +15879,18 @@ class ChatViewModel(
         tools: List<AgentToolDefinition>,
     ): String? = preflightValidateToolCallImpl(name, args, tools)
 
+    /** [audit-leftover-6] Audit a call refused before [executeTool] ran it. */
+    private fun recordAuditRefusal(name: String, argsJson: String, title: String?) {
+        com.openminis.app.agent.AuditRecorder.record(
+            sessionId = realSessionId.ifEmpty { sessionId },
+            tool = name,
+            title = title ?: name,
+            argsJson = argsJson,
+            success = false,
+            durationMs = 0,
+        )
+    }
+
     private suspend fun executeTool(
         name: String,
         argsJson: String,
@@ -15844,15 +15915,18 @@ class ChatViewModel(
         // model writes these itself in long sessions (INV-261125-OFFLOADARG);
         // run, they became a shell command, a daily-memory entry, a sub agent
         // task or a question to the user.
-        ContextOffload.placeholderGate(name, toolId, argsJson)?.let {
-            return ToolExecutionResult(it, false, toolTitle = toolTitle)
-        }
-
         // [fix41] Audit: time the dispatch and record at the single exit
         // below, so every tool that runs through this funnel lands in the
         // session's audit log exactly once (agent/AuditRecorder).
+        // [audit-leftover-6] The gate refusal and a throwing dispatch used
+        // to bypass the record entirely — the audit log only ever showed
+        // calls that returned normally.
         val auditStartMs = System.currentTimeMillis()
-        val result = when (name) {
+        ContextOffload.placeholderGate(name, toolId, argsJson)?.let {
+            recordAuditRefusal(name, argsJson, toolTitle)
+            return ToolExecutionResult(it, false, toolTitle = toolTitle)
+        }
+        val result = try { when (name) {
             FileReadTool.NAME -> {
                 val result = FileReadTool.execute(argsJson, fsSessionId, context)
                 // Record skill usage when SKILL.md under /var/minis/skills/<id>/ is read.
@@ -15928,8 +16002,20 @@ class ChatViewModel(
                         action == "resume" -> executeResumeAgents(argsJson)
                         action == "status" || action == "steer" || action == "cancel" || action == "extend" ||
                             (isLegacyStatus && action.isEmpty()) -> executeAgentStatus(argsJson)
-                        else ->
+                        // [audit-leftover-5] Only the documented default
+                        // delegates. Any other action used to fall into
+                        // executeDelegateTask, so a typo'd control call
+                        // (action="cancle" with a task field) started a
+                        // sub agent instead of erroring.
+                        action == "delegate" || action.isEmpty() ->
                             executeDelegateTask(argsJson, toolId, toolBlocks, assistantId, currentText)
+                        else -> ToolExecutionResult(
+                            com.openminis.app.agent.jobs.HelperRunner.rejectionJson(
+                                "unknown_action",
+                                "Unknown subagent_task action \"$action\". Use delegate, status, steer, cancel, resume or extend.",
+                            ),
+                            false,
+                        )
                     }
                 } else {
                     // The delegate block is rendered by parseHelperBlock, which
@@ -15996,6 +16082,18 @@ class ChatViewModel(
                     },
                 )
             else -> ToolExecutionResult("Unknown tool: $name", false)
+        } } catch (e: Exception) {
+            // [audit-leftover-6] Record, then let the caller's handling
+            // (cancellation included) proceed exactly as before.
+            com.openminis.app.agent.AuditRecorder.record(
+                sessionId = realSessionId.ifEmpty { sessionId },
+                tool = name,
+                title = toolTitle,
+                argsJson = argsJson,
+                success = false,
+                durationMs = System.currentTimeMillis() - auditStartMs,
+            )
+            throw e
         }
         com.openminis.app.agent.AuditRecorder.record(
             sessionId = realSessionId.ifEmpty { sessionId },
@@ -18790,7 +18888,7 @@ Memory system (currently DISABLED):
             " For delegating a whole task that needs tools and multiple rounds, use the subagent_task tool instead."
         } else ""
         val browserPromptBullet = if (browserToolEnabled) """- browser_use: Web browsing (navigate, screenshot, click, type, get_text, scroll, scroll_and_collect, get_readable, get_backbone, fetch, etc.). Starts with a desktop Chrome user agent. Use screenshot to see the page.
-  当 browser_use 触达 Google 登录 / OAuth 页（accounts.google.com、signin.google.com、myaccount.google.com、oauth2.googleapis.com 等）或网页返回 "disallowed_useragent" / 403 包含 "browser is not secure" 字样时，**不要重试或尝试登录** — Google 永久禁止 in-app WebView 完成登录，重试只会浪费 turn。改为告诉用户："此页面需要在系统 Chrome 完成登录" 并给出可点击的 Markdown link [在 Chrome 中打开](https://accounts.google.com/...)。点该 link 时 app 会跳出 Custom Tab；用户在 Chrome 完成操作后，请他**把所需结果（邮件正文 / 文档摘要 / 表格数据）粘贴回 chat**，你再继续帮他处理。这是 Android 平台限制，不是 bug。${toolListMemoryBullets}""" else ""
+  当 browser_use 触达 Google 登录 / OAuth 页（accounts.google.com、signin.google.com、myaccount.google.com、oauth2.googleapis.com 等）或网页返回 "disallowed_useragent" / 403 包含 "browser is not secure" 字样时，**不要重试或尝试登录** — Google 永久禁止 in-app WebView 完成登录，重试只会浪费 turn。改为告诉用户："此页面需要在系统默认浏览器完成登录" 并给出可点击的 Markdown link [在浏览器中打开](https://accounts.google.com/...)。点该 link 时 app 会跳出 Custom Tab（默认浏览器，不一定是 Chrome）；用户在浏览器完成操作后，请他**把所需结果（邮件正文 / 文档摘要 / 表格数据）粘贴回 chat**，你再继续帮他处理。这是 Android 平台限制，不是 bug。${toolListMemoryBullets}""" else ""
         // [T-port-user-ask] The only user_ask text in the system prompt, and
         // only when the tool is in this run (iOS 92e19f6ae). Everything else
         // travels with the tool definition itself.
