@@ -1436,7 +1436,7 @@
     <string name="model_group_detail_thinking_low">低</string>
     <string name="model_group_detail_thinking_medium">中</string>
     <string name="model_group_detail_thinking_high">高</string>
-    <string name="model_group_detail_thinking_xhigh">超高</string>
+    <string name="model_group_detail_thinking_xhigh">xhigh</string>
     <string name="model_group_detail_thinking_max">最高</string>
     <string name="model_group_detail_thinking_ultra">至高</string>
     <string name="model_group_detail_limit_context_window">限制上下文窗口</string>
@@ -1949,9 +1949,9 @@
     <string name="thinking_level_low">低</string>
     <string name="thinking_level_medium">中</string>
     <string name="thinking_level_high">高</string>
-    <string name="thinking_level_max">极高</string>
-    <string name="thinking_level_xhigh">超高</string>
-    <string name="thinking_level_ultra">至高</string>
+    <string name="thinking_level_max">max</string>
+    <string name="thinking_level_xhigh">xhigh</string>
+    <string name="thinking_level_ultra">ultra</string>
     <string name="thinking_level_sheet_title">思考强度</string>
     <string name="model_picker_title">选择模型</string>
     <string name="model_picker_done">完成</string>
