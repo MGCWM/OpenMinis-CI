@@ -16118,6 +16118,7 @@ class ChatViewModel(
             // next turn via pendingScriptedTurn — then the model answers it and
             // resumes. Other programmatic prompts still wait for the drain.
             // QueuedPromptBatching.nextInsertBatch holds the rules.
+            dropConsumedJobCards() // [fix59] never inject a consumed card
             val insertBatch = QueuedPromptBatching.nextInsertBatch(_promptQueue.value)
             // [FIX-261127-SUBAGENT-QUEUE-ANDROID] Finished / interrupted sub
             // agent results now go in here too (after a user follow-up, before
@@ -18442,6 +18443,16 @@ class ChatViewModel(
                     ToolExecutionResult(registry.describe(job), true, toolTitle = toolTitle)
                 } else {
                     val list = registry.jobsFor(ownerSessionId)
+                    // [fix59] Listing shows finished jobs' state+exit: the
+                    // agent is awake and aware, so their completion cards
+                    // are redundant (output stays fetchable via result).
+                    // Without this, a card queued behind a long turn was
+                    // fed after the report as a late wake-up (2026-12-29).
+                    list.forEach { j ->
+                        if (j.state != com.openminis.app.sandbox.ShellJobRegistry.State.RUNNING) {
+                            j.resultConsumed = true
+                        }
+                    }
                     if (list.isEmpty()) {
                         ToolExecutionResult("No background shell jobs in this conversation.", true, toolTitle = toolTitle)
                     } else {
@@ -18479,6 +18490,7 @@ class ChatViewModel(
                 }
                 val job = owned(jobId) ?: return notFound(jobId)
                 if (job.state != com.openminis.app.sandbox.ShellJobRegistry.State.RUNNING) {
+                    job.resultConsumed = true // [fix59] agent already knows
                     ToolExecutionResult("Job ${job.id} already finished (${job.state}).", true, toolTitle = toolTitle)
                 } else {
                     registry.cancel(job.id)
