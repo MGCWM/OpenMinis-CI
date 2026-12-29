@@ -17,6 +17,7 @@ import com.openminis.app.provider.LLMProvider
 import com.openminis.app.provider.applyUserAgentOverride
 import com.openminis.app.provider.safeOptString
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -175,7 +176,14 @@ class AnthropicProvider internal constructor(
             headerMap[name] = request.headers[name] ?: ""
         }
 
-        val response = client.newCall(request).execute()
+        // [audit-31] callbackFlow cancellation cannot interrupt the blocking
+        // execute()/readLine() below by itself: without this hook a stopped
+        // turn kept the socket (and upstream generation/billing) alive until
+        // the next chunk or the 10-minute read timeout. Cancelling the
+        // OkHttp call closes the socket immediately.
+        val call = client.newCall(request)
+        coroutineContext[Job]?.invokeOnCancellation { call.cancel() }
+        val response = call.execute()
         val durationMs = System.currentTimeMillis() - startTime
         // [T-quota-claude-subscription] Errors included: a 429 still reports usage.
         if (isOAuth) com.openminis.app.quota.QuotaObservationSink.recordAnthropicResponse(quotaInstanceId, response.headers)
@@ -276,8 +284,15 @@ class AnthropicProvider internal constructor(
             var line: String?
             while (reader.readLine().also { line = it } != null) {
                 val l = line ?: continue
-                if (!l.startsWith("data: ")) continue
-                val payload = l.removePrefix("data: ")
+                // [audit-37] Tolerate `data:` with or without the optional
+                // space (HTML5 SSE: only one leading space is ignorable);
+                // some relays emit `data:{...}` and strict `data: `
+                // matching dropped every chunk as an empty reply. Same
+                // handling as OpenAIProvider.
+                if (!l.startsWith("data:")) continue
+                val payload = l.removePrefix("data:").let {
+                    if (it.startsWith(" ")) it.removePrefix(" ") else it
+                }
                 if (payload == "[DONE]") { sawDone = true; break }
 
                 val event = try { JSONObject(payload) } catch (_: Exception) { continue }
@@ -428,6 +443,9 @@ class AnthropicProvider internal constructor(
             // catch below and never runs a half-received call.
             if (isActive) closeUnterminatedTool(if (sawDone) "[DONE]" else "eof")
         } catch (e: Exception) {
+            // Our own cancellation (call.cancel() above surfaces as an
+            // IOException from readLine) is not a stream error.
+            if (!isActive) throw e
             cancel("Stream error", mapError(e))
         } finally {
             reader.close()

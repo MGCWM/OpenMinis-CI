@@ -32,7 +32,15 @@ object WebViewNetworkProxy {
     /** [fix31] How many times one page may be re-challenged before we stop. */
     private const val MAX_AUTH_ATTEMPTS = 3
 
-    /** [fix31] Rejection counter keyed by "pageHost|realm"; cleared per page. */
+    /** [fix31] TRUE-rejection counter keyed by "pageHost|realm" — only a
+     * challenge that comes back after credentials were already supplied
+     * ([HttpAuthHandler.useHttpAuthUsernamePassword] == false: Chromium
+     * WebView returns true iff this is the first challenge attempt for
+     * the connection) counts. The first
+     * 407 on every fresh proxy connection is the normal handshake, not a
+     * rejection; counting it (the old code) burned the budget on
+     * successful auths and permanently cancelled a busy page. Cleared per
+     * page and whenever the borrowed/applied scope or credentials change. */
     private val authAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     private val direct = Executor { it.run() }
@@ -43,6 +51,16 @@ object WebViewNetworkProxy {
     /** Credentials for the current override, read by [answerAuth]. */
     @Volatile
     private var credentials: Pair<String, String>? = null
+
+    /** [audit-29] Swap credentials; a scope/tag/password change is a new
+     * auth identity, so the rejection budget resets with it — rejections
+     * earned against the old endpoint must not cancel the new one. */
+    private fun updateCredentials(next: Pair<String, String>?) {
+        if (credentials != next) {
+            credentials = next
+            resetAuthAttempts()
+        }
+    }
 
     fun isSupported(): Boolean =
         runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) }.getOrDefault(false)
@@ -85,7 +103,7 @@ object WebViewNetworkProxy {
         val hp = ep?.httpPort
         val want = hp?.let { "127.0.0.1:$it" }
         if (want == applied) {
-            credentials = if (ep != null && hp != null) ep.tag to ep.password else null
+            updateCredentials(if (ep != null && hp != null) ep.tag to ep.password else null)
             return
         }
         if (!isSupported()) {
@@ -94,11 +112,11 @@ object WebViewNetworkProxy {
         }
         try {
             if (want == null) {
-                credentials = null
+                updateCredentials(null)
                 ProxyController.getInstance().clearProxyOverride(direct) {}
                 AppLogger.info(TAG, "[Net][Browser] WebView -> direct (override cleared)")
             } else {
-                credentials = ep!!.tag to ep.password
+                updateCredentials(ep!!.tag to ep.password)
                 val config = ProxyConfig.Builder()
                     .addProxyRule("http://$want")
                     .addBypassRule("localhost")
@@ -108,6 +126,7 @@ object WebViewNetworkProxy {
                 ProxyController.getInstance().setProxyOverride(config, direct) {}
                 AppLogger.info(TAG, "[Net][Browser] WebView -> local entry $want (tag=${ep.tag})")
             }
+            if (applied != want) resetAuthAttempts()  // [audit-29] new endpoint, fresh budget
             applied = want
         } catch (t: Throwable) {
             // Never let a WebView quirk take the app down; the browser then
@@ -214,7 +233,7 @@ object WebViewNetworkProxy {
             // Same endpoint is already installed — but the 407 username is
             // the routing tag, so it must match the scope we just borrowed
             // from even when the address did not change.
-            credentials = ep.tag to ep.password
+            updateCredentials(ep.tag to ep.password)
             borrowedTag = ep.tag
             googleAuthBorrow = true
             return true
@@ -231,8 +250,9 @@ object WebViewNetworkProxy {
                 .addBypassRule("[::1]")
                 .build()
             ProxyController.getInstance().setProxyOverride(config, direct) {}
+            if (applied != want) resetAuthAttempts()  // [audit-29] borrowed scope/endpoint changed
             applied = want
-            credentials = ep.tag to ep.password
+            updateCredentials(ep.tag to ep.password)
             borrowedTag = ep.tag
             googleAuthBorrow = true
             AppLogger.info(TAG, "[Net][Browser] Google auth borrow: WebView -> local entry $want (tag=${ep.tag})")
@@ -275,16 +295,28 @@ object WebViewNetworkProxy {
         val pageHost = pageUrl?.let { runCatching { android.net.Uri.parse(it).host }.getOrNull() }
         if (pageHost == "127.0.0.1" || pageHost == "localhost" || pageHost == "::1") return false
 
-        val key = (pageHost ?: host ?: "?") + "|" + realm
-        val n = authAttempts.getOrPut(key) { 0 } + 1
-        authAttempts[key] = n
-        if (n > MAX_AUTH_ATTEMPTS) {
-            AppLogger.info(
-                TAG,
-                "[Net][Browser] proxy auth rejected ${n - 1}x for $key; cancelling instead of looping",
-            )
-            runCatching { handler.cancel() }
-            return true
+        // [audit-29] Only a re-challenge after credentials were supplied
+        // is a rejection. Chromium WebView's useHttpAuthUsernamePassword
+        // returns true iff this is the FIRST challenge attempt for the
+        // connection (ChromeHttpAuthHandler note); false means the
+        // credentials we already supplied were rejected and the entry is
+        // asking again. A first challenge is the normal 407 handshake
+        // every fresh proxy connection performs — the old code counted
+        // those too, so >3 successful auths for one page host exhausted
+        // the budget and the WebView got permanently cancelled.
+        if (!handler.useHttpAuthUsernamePassword()) {
+            val key = (pageHost ?: host ?: "?") + "|" + realm
+            val n = authAttempts.merge(key, 1, Int::plus) ?: 1
+            if (n > MAX_AUTH_ATTEMPTS) {
+                AppLogger.info(
+                    TAG,
+                    "[Net][Browser] proxy auth rejected ${n}x for $key; cancelling instead of looping",
+                )
+                runCatching { handler.cancel() }
+                return true
+            }
+            // Retry with the CURRENT credentials: a rejection can mean the
+            // entry restarted (new password) after this connection began.
         }
         handler.proceed(c.first, c.second)
         return true

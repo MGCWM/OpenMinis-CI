@@ -16,10 +16,12 @@ import com.openminis.app.data.model.ThinkingLevel
 import com.openminis.app.provider.LLMProvider
 import com.openminis.app.provider.safeOptString
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -127,6 +129,9 @@ class GeminiProvider(
      */
     private fun executeWithThinkingRetry(
         method: String,
+        // [audit-31] Lets a streaming caller cancel the in-flight call when
+        // its coroutine is cancelled; invoked before each execute().
+        onCall: (okhttp3.Call) -> Unit = {},
         bodyFor: (ThinkingRuleResolver.GeminiThinkingFormat?) -> JSONObject,
     ): okhttp3.Response {
         val separator = if ('?' in method) "&" else "?"
@@ -142,7 +147,9 @@ class GeminiProvider(
                 .applyUserAgentOverride(null)
                 .build()
             val startedAt = System.currentTimeMillis()
-            val response = client.newCall(request).execute()
+            val call = client.newCall(request)
+            onCall(call)
+            val response = call.execute()
             // [PAR-261101-10] The only provider that was missing from
             // debug.llmRequests. The log masks the `key=` query parameter.
             if (com.openminis.app.BuildConfig.DEV_TOOLS) {
@@ -194,7 +201,13 @@ class GeminiProvider(
     ): Flow<LLMStreamChunk> = callbackFlow {
         // [OpenMinis#470] A thinking-parameter 400 arrives before any byte of the
         // stream, so the retry inside never follows output already sent.
-        val response = executeWithThinkingRetry("streamGenerateContent?alt=sse") { format ->
+        // [audit-31] callbackFlow cancellation cannot interrupt the blocking
+        // execute()/readLine() by itself: cancel the OkHttp call so a stopped
+        // turn closes the socket instead of billing until the read timeout.
+        val response = executeWithThinkingRetry(
+            "streamGenerateContent?alt=sse",
+            onCall = { call -> coroutineContext[Job]?.invokeOnCancellation { call.cancel() } },
+        ) { format ->
             buildRequestBody(messages, systemPrompt, maxTokens, temperature, imageParts, tools, thinkingLevel, format)
         }
         if (!response.isSuccessful) {
@@ -210,8 +223,15 @@ class GeminiProvider(
             var line: String?
             while (reader.readLine().also { line = it } != null) {
                 val l = line ?: continue
-                if (!l.startsWith("data: ")) continue
-                val payload = l.removePrefix("data: ")
+                // [audit-37] Tolerate `data:` with or without the optional
+                // space (HTML5 SSE: only one leading space is ignorable);
+                // some relays emit `data:{...}` and strict `data: `
+                // matching dropped every chunk as an empty reply. Same
+                // handling as OpenAIProvider.
+                if (!l.startsWith("data:")) continue
+                val payload = l.removePrefix("data:").let {
+                    if (it.startsWith(" ")) it.removePrefix(" ") else it
+                }
 
                 val json = try { JSONObject(payload) } catch (_: Exception) { continue }
 
@@ -250,6 +270,9 @@ class GeminiProvider(
             }
             send(LLMStreamChunk.Finished(lastFinishReason ?: "end_turn"))
         } catch (e: Exception) {
+            // Our own cancellation (call.cancel() surfaces as an IOException
+            // from readLine) is not a stream error.
+            if (!isActive) throw e
             cancel("Stream error", mapError(e))
         } finally {
             reader.close()

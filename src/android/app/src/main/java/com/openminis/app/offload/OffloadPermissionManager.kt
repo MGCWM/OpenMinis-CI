@@ -200,7 +200,21 @@ object OffloadPermissionManager {
     private val _pendingAndroidPermission = MutableStateFlow<AndroidPermissionRequest?>(null)
     val pendingAndroidPermission: StateFlow<AndroidPermissionRequest?> = _pendingAndroidPermission.asStateFlow()
 
+    /**
+     * [audit-2026-12-29] System-permission requests queue like the two
+     * in-app dialogs above. This was the last single slot: a second
+     * concurrent request overwrote the first one's continuation, which
+     * then waited out the full [SYSTEM_DIALOG_TIMEOUT_MS] even though
+     * the user had answered, and the stale answer could resume the
+     * wrong caller. Two UI bridges also watch [pendingAndroidPermission]
+     * (MainActivity and ChatScreen); [claimAndroidPermission] lets only
+     * the first of them drive the system dialog, and answers are
+     * matched to their request by identity.
+     */
+    private val androidPermissionTurn = Mutex()
+    private val androidPermissionLock = Any()
     private var androidPermissionContinuation: kotlin.coroutines.Continuation<AndroidPermissionResult>? = null
+    private var androidPermissionClaimed = false
 
     /**
      * Ask the UI layer to drive the system runtime-permission flow for the
@@ -217,31 +231,89 @@ object OffloadPermissionManager {
      * elapses.
      */
     suspend fun requestAndroidPermission(permissions: List<String>): AndroidPermissionResult {
-        val timed = withTimeoutOrNull(SYSTEM_DIALOG_TIMEOUT_MS) {
-            suspendCancellableCoroutine<AndroidPermissionResult> { cont ->
-                androidPermissionContinuation = cont
-                _pendingAndroidPermission.value = AndroidPermissionRequest(permissions)
-                cont.invokeOnCancellation {
-                    _pendingAndroidPermission.value = null
-                    androidPermissionContinuation = null
-                }
-            }
-        }
-        if (timed == null) {
-            // Timed out — clear the pending request so the UI doesn't fire a
-            // stale permission dialog later.
-            _pendingAndroidPermission.value = null
-            androidPermissionContinuation = null
+        if (!lockWithin(androidPermissionTurn)) {
+            timedOut("system permission $permissions: no turn")
             return AndroidPermissionResult.TIMEOUT
         }
-        return timed
+        try {
+            val request = AndroidPermissionRequest(permissions)
+            val timed = withTimeoutOrNull(SYSTEM_DIALOG_TIMEOUT_MS) {
+                suspendCancellableCoroutine<AndroidPermissionResult> { cont ->
+                    synchronized(androidPermissionLock) {
+                        androidPermissionContinuation = cont
+                        androidPermissionClaimed = false
+                        _pendingAndroidPermission.value = request
+                    }
+                    // Clears only its own request: the next queued one may
+                    // already be showing by the time this fires.
+                    cont.invokeOnCancellation {
+                        synchronized(androidPermissionLock) {
+                            if (_pendingAndroidPermission.value === request) {
+                                _pendingAndroidPermission.value = null
+                                androidPermissionContinuation = null
+                            }
+                        }
+                    }
+                }
+            }
+            if (timed == null) {
+                // Timed out — clear the pending request so the UI doesn't
+                // fire a stale permission dialog later.
+                synchronized(androidPermissionLock) {
+                    if (_pendingAndroidPermission.value === request) {
+                        _pendingAndroidPermission.value = null
+                        androidPermissionContinuation = null
+                    }
+                }
+                return AndroidPermissionResult.TIMEOUT
+            }
+            return timed
+        } finally {
+            androidPermissionTurn.unlock()
+        }
     }
 
-    /** Called from UI after the system permission dialog returns. */
+    /**
+     * [audit-2026-12-29] First UI bridge to claim [request] drives the
+     * system dialog for it; the other bridge (MainActivity vs
+     * ChatScreen) must not launch a second dialog for the same request.
+     */
+    fun claimAndroidPermission(request: AndroidPermissionRequest): Boolean =
+        synchronized(androidPermissionLock) {
+            if (_pendingAndroidPermission.value !== request || androidPermissionClaimed) {
+                false
+            } else {
+                androidPermissionClaimed = true
+                true
+            }
+        }
+
+    /**
+     * Called from UI after the system permission dialog returns.
+     * Identity-matched: a stale bridge answer (its request already timed
+     * out and the next queued one is showing) resumes nobody.
+     * Returns false when [request] is no longer pending.
+     */
+    fun respondToAndroidPermission(
+        request: AndroidPermissionRequest,
+        result: AndroidPermissionResult,
+    ): Boolean {
+        val cont = synchronized(androidPermissionLock) {
+            if (_pendingAndroidPermission.value !== request) return false
+            _pendingAndroidPermission.value = null
+            androidPermissionContinuation.also { androidPermissionContinuation = null }
+        }
+        cont?.resume(result)
+        return true
+    }
+
+    /** Answers whatever request is currently pending (tests, legacy callers). */
     fun respondToAndroidPermission(result: AndroidPermissionResult) {
-        _pendingAndroidPermission.value = null
-        androidPermissionContinuation?.resume(result)
-        androidPermissionContinuation = null
+        val cont = synchronized(androidPermissionLock) {
+            _pendingAndroidPermission.value = null
+            androidPermissionContinuation.also { androidPermissionContinuation = null }
+        }
+        cont?.resume(result)
     }
 
     /** Overload kept for callers that only have a granted/denied bool. */

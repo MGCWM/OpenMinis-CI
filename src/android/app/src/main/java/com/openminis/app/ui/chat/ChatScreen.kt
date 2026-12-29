@@ -1297,6 +1297,10 @@ fun ChatScreen(
     // a dialog. Re-query the live permission state via checkSelfPermission to
     // decide success — this is what actually matters to the caller.
     val currentPermissionsRef = remember { mutableStateOf<Array<String>>(emptyArray()) }
+    // [audit-2026-12-29] The request this bridge claimed, so its answer is
+    // matched by identity and a stale callback resumes nobody.
+    val currentAndroidPermissionRequestRef =
+        remember { mutableStateOf<OffloadPermissionManager.AndroidPermissionRequest?>(null) }
     val androidPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
@@ -1304,11 +1308,20 @@ fun ChatScreen(
         val grantedNow = perms.isNotEmpty() && perms.any { p ->
             ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
         }
-        OffloadPermissionManager.respondToAndroidPermission(grantedNow)
+        currentAndroidPermissionRequestRef.value?.let { req ->
+            OffloadPermissionManager.respondToAndroidPermission(
+                req,
+                if (grantedNow) OffloadPermissionManager.AndroidPermissionResult.GRANTED
+                else OffloadPermissionManager.AndroidPermissionResult.DENIED,
+            )
+        }
+        currentAndroidPermissionRequestRef.value = null
     }
     val pendingAndroidPermission by OffloadPermissionManager.pendingAndroidPermission.collectAsState()
     LaunchedEffect(pendingAndroidPermission) {
         val req = pendingAndroidPermission ?: return@LaunchedEffect
+        // MainActivity watches the same flow; only the claiming bridge drives it.
+        if (!OffloadPermissionManager.claimAndroidPermission(req)) return@LaunchedEffect
         val perms = req.permissions.toTypedArray()
         // Short-circuit when everything's already granted — some OEM builds
         // launch a no-op dialog that still flashes on screen otherwise.
@@ -1316,10 +1329,13 @@ fun ChatScreen(
             ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
         }
         if (alreadyGranted) {
-            OffloadPermissionManager.respondToAndroidPermission(true)
+            OffloadPermissionManager.respondToAndroidPermission(
+                req, OffloadPermissionManager.AndroidPermissionResult.GRANTED,
+            )
             return@LaunchedEffect
         }
         currentPermissionsRef.value = perms
+        currentAndroidPermissionRequestRef.value = req
         androidPermissionLauncher.launch(perms)
     }
 

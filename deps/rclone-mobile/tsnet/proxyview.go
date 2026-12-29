@@ -31,22 +31,24 @@ type peerBrief struct {
 }
 
 type routeCache struct {
-	at       time.Time
-	running  bool
-	state    string
-	prefixes []netip.Prefix
-	exit     bool
-	exitV6   bool // the exit node routes ::/0
-	exitUp   bool // the exit node is online
-	accept   bool
-	self     []netip.Addr // this node's tailnet addresses
-	suffix   string
-	short    map[string]bool         // peers' first DNS label, for bare MagicDNS names
-	peers    map[string]*peerBrief   // by Tailscale IP, full DNS name and short name
-	hosts    map[string][]netip.Addr // full MagicDNS name to Tailscale IPs (self + peers), for the DNS fallback
-	online   int
-	total    int
-	health   string
+	at         time.Time // last refresh attempt that produced (or kept) this snapshot
+	staleSince time.Time // when Status last answered, while failures keep this snapshot
+	failures   int       // consecutive Status failures behind this snapshot
+	running    bool
+	state      string
+	prefixes   []netip.Prefix
+	exit       bool
+	exitV6     bool // the exit node routes ::/0
+	exitUp     bool // the exit node is online
+	accept     bool
+	self       []netip.Addr // this node's tailnet addresses
+	suffix     string
+	short      map[string]bool         // peers' first DNS label, for bare MagicDNS names
+	peers      map[string]*peerBrief   // by Tailscale IP, full DNS name and short name
+	hosts      map[string][]netip.Addr // full MagicDNS name to Tailscale IPs (self + peers), for the DNS fallback
+	online     int
+	total      int
+	health     string
 }
 
 var (
@@ -57,6 +59,35 @@ var (
 )
 
 const routeCacheTTL = 5 * time.Second
+
+// maxStatusFailures is how many consecutive Status failures keep serving
+// the last good snapshot (about 30s at routeCacheTTL). Clearing it on the
+// first transient error would empty the prefix/exit view and fail open:
+// tailnet and exit-node traffic would leak out direct. Only a node that
+// stays unanswerable past this is treated as gone.
+const maxStatusFailures = 6
+
+// statusFailureSnapshot decides what a failed refresh installs: the
+// previous snapshot, re-stamped with the attempt time and carrying
+// staleSince/failures, while it still holds routing worth keeping and
+// the failure streak is within maxStatusFailures; otherwise next (the
+// empty StatusError view).
+func statusFailureSnapshot(prev, next routeCache, now time.Time) routeCache {
+	failures := prev.failures + 1
+	keep := !prev.at.IsZero() && failures <= maxStatusFailures &&
+		(prev.running || prev.exit || len(prev.prefixes) > 0 || len(prev.hosts) > 0)
+	if !keep {
+		next.failures = failures
+		return next
+	}
+	kept := prev
+	kept.at = now
+	if kept.staleSince.IsZero() {
+		kept.staleSince = prev.at
+	}
+	kept.failures = failures
+	return kept
+}
 
 func startRefresher() {
 	refreshOnce.Do(func() {
@@ -100,19 +131,28 @@ func refreshRoutes() {
 	mu.Lock()
 	s := srv
 	mu.Unlock()
+	var statusErr error
 	if s != nil {
 		next.state = "Starting"
-		if lc, err := s.LocalClient(); err == nil {
+		lc, err := s.LocalClient()
+		if err != nil {
+			statusErr = err
+			next.state = "StatusError"
+		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			st, err := lc.Status(ctx)
-			accept := false
+			// A prefs hiccup must not drop accepted subnet routes either:
+			// keep the last known RouteAll until prefs answer again.
+			cacheMu.Lock()
+			accept := cache.accept
+			cacheMu.Unlock()
 			if prefs, perr := lc.GetPrefs(ctx); perr == nil {
 				accept = prefs.RouteAll
 			}
 			cancel()
 			if err != nil {
+				statusErr = err
 				next.state = "StatusError"
-				Logf("[Net][TS] status unavailable: %v (tailnet destinations follow their route until it answers)", err)
 			} else {
 				next.state = st.BackendState
 				next.running = st.BackendState == "Running"
@@ -170,8 +210,18 @@ func refreshRoutes() {
 	}
 	cacheMu.Lock()
 	prev := cache
+	if statusErr != nil {
+		next = statusFailureSnapshot(prev, next, time.Now())
+	}
 	cache = next
 	cacheMu.Unlock()
+	if statusErr != nil {
+		if next.staleSince.IsZero() {
+			Logf("[Net][TS] status unavailable: %v (failure %d, route snapshot cleared)", statusErr, next.failures)
+		} else {
+			Logf("[Net][TS] status unavailable: %v (failure %d, keeping route snapshot from %s)", statusErr, next.failures, next.staleSince.Format(time.RFC3339))
+		}
+	}
 	logTransitions(prev, next)
 }
 

@@ -49,6 +49,20 @@ object UserAskCenter {
     val asks: StateFlow<Map<String, PendingAsk>> = _asks.asStateFlow()
 
     private val waiters = HashMap<String, CancellableContinuation<String>>()
+
+    /**
+     * [audit-2026-12-29] When each ask turned terminal (in-process only;
+     * PendingAsk carries no resolved-at). Terminal asks were retained for
+     * the card forever — [forget] had no caller — so the map, and the
+     * 1s ticker scanning it, grew for the life of the process.
+     * [pruneTerminal] drops consumed ones past the TTL / cap; an
+     * unconsumed terminal ask (answer not yet handed on) is never pruned.
+     */
+    private val terminalSinceMs = HashMap<String, Long>()
+
+    /** Consumed terminal asks kept for the card; older ones are pruned. */
+    internal const val MAX_RETAINED_TERMINAL_ASKS = 100
+    internal const val TERMINAL_ASK_TTL_MS = 3_600_000L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var tickJob: Job? = null
 
@@ -142,8 +156,10 @@ object UserAskCenter {
         synchronized(lock) {
             // [T-user-ask-deferred] No tool call waits on a deferred ask.
             if (ownedByToolCall && !a.deferred) inProcess += a.requestId
+            if (a.state.isTerminal) terminalSinceMs[a.requestId] = clock()
             _asks.value = _asks.value + (a.requestId to a)
         }
+        pruneTerminal()
         onChanged?.invoke(a)
         AppLogger.info(
             TAG,
@@ -303,8 +319,42 @@ object UserAskCenter {
 
     /** Wall clock: an ask that expired while the process slept resolves on the next tick. */
     internal fun tick(nowMs: Long = clock()) {
+        // Only pending asks can expire; terminal ones are pruned, not scanned.
         for (a in _asks.value.values) {
-            if (a.isExpired(nowMs)) resolve(a.requestId, "TIMED OUT - nothing applied") { it.resolveTimedOut() }
+            if (a.state == UserAskState.PENDING && a.isExpired(nowMs)) {
+                resolve(a.requestId, "TIMED OUT - nothing applied") { it.resolveTimedOut() }
+            }
+        }
+        pruneTerminal(nowMs)
+    }
+
+    /**
+     * [audit-2026-12-29] Drop consumed terminal asks past [TERMINAL_ASK_TTL_MS]
+     * or beyond the [MAX_RETAINED_TERMINAL_ASKS] newest. Pending and
+     * unconsumed terminal asks (answer not yet handed on, e.g. a deferred
+     * ask awaiting delivery) are never dropped. The stored record is the
+     * durable copy; this only bounds memory.
+     */
+    internal fun pruneTerminal(nowMs: Long = clock()) {
+        synchronized(lock) {
+            val consumedTerminal = _asks.value.values
+                .filter { it.state.isTerminal && it.consumed }
+            if (consumedTerminal.isEmpty()) return
+            val keep = consumedTerminal
+                .filter { nowMs - (terminalSinceMs[it.requestId] ?: it.createdAtMs) < TERMINAL_ASK_TTL_MS }
+                .sortedByDescending { terminalSinceMs[it.requestId] ?: it.createdAtMs }
+                .take(MAX_RETAINED_TERMINAL_ASKS)
+                .mapTo(HashSet()) { it.requestId }
+            val dropped = consumedTerminal.map { it.requestId }.filter { it !in keep }
+            if (dropped.isEmpty()) return
+            _asks.value = _asks.value - dropped.toSet()
+            for (id in dropped) {
+                terminalSinceMs -= id
+                inProcess -= id
+                deferredUnstored -= id
+                deferredHeld -= id
+                waiters.remove(id)
+            }
         }
     }
 
@@ -343,6 +393,7 @@ object UserAskCenter {
             synchronized(lock) { inProcess -= a.requestId }
             AppLogger.info(TAG, "[UserAsk] DELIVERED req=${a.requestId.take(8)} tool=${id.take(16)}")
         }
+        pruneTerminal()
     }
 
     /**
@@ -353,6 +404,7 @@ object UserAskCenter {
     fun markDeferredConsumed(requestId: String): Boolean {
         var won = false
         mutate(requestId) { a -> if (a.consumed) a else { won = true; a.copy(consumed = true) } }
+        if (won) pruneTerminal()
         return won
     }
 
@@ -360,6 +412,7 @@ object UserAskCenter {
     fun forget(requestId: String) {
         synchronized(lock) {
             _asks.value = _asks.value - requestId
+            terminalSinceMs -= requestId
             inProcess -= requestId
             deferredUnstored -= requestId
             deferredHeld -= requestId
@@ -388,6 +441,7 @@ object UserAskCenter {
             val cur = _asks.value[requestId] ?: return
             val next = transition(cur) ?: return
             _asks.value = _asks.value + (requestId to next)
+            terminalSinceMs[requestId] = clock()
             resolved = next
             waiter = waiters.remove(requestId)
         }
@@ -423,6 +477,7 @@ object UserAskCenter {
         synchronized(lock) {
             _asks.value = emptyMap()
             waiters.clear()
+            terminalSinceMs.clear()
             inProcess.clear()
             deferredUnstored.clear()
             deferredHeld.clear()

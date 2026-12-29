@@ -219,20 +219,36 @@ class ShizukuBackend(private val appContext: Context) {
 
         val out = StringBuilder()
         val err = StringBuilder()
-        val outThread = Thread {
+        // [audit-33] Drain fully but retain only the first
+        // MAX_PROCESS_OUTPUT_BYTES per stream: unbounded StringBuilders let
+        // a chatty privileged command (`yes`, a huge dump) OOM the app.
+        fun drain(stream: java.io.InputStream?, into: StringBuilder) {
             runCatching {
-                proc.inputStream?.use { s ->
-                    s.bufferedReader().forEachLine { l -> synchronized(out) { out.append(l).append('\n') } }
+                stream?.use { s ->
+                    val kept = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(8192)
+                    var total = 0L
+                    while (true) {
+                        val n = s.read(chunk)
+                        if (n < 0) break
+                        total += n
+                        val room = MAX_PROCESS_OUTPUT_BYTES - kept.size()
+                        if (room > 0) kept.write(chunk, 0, minOf(n, room))
+                    }
+                    synchronized(into) {
+                        into.append(kept.toString(Charsets.UTF_8.name()))
+                        if (total > MAX_PROCESS_OUTPUT_BYTES) {
+                            if (into.isNotEmpty() && into.last() != '\n') into.append('\n')
+                            into.append(
+                                "[output truncated at $MAX_PROCESS_OUTPUT_BYTES bytes; $total bytes total]\n",
+                            )
+                        }
+                    }
                 }
             }
         }
-        val errThread = Thread {
-            runCatching {
-                proc.errorStream?.use { s ->
-                    s.bufferedReader().forEachLine { l -> synchronized(err) { err.append(l).append('\n') } }
-                }
-            }
-        }
+        val outThread = Thread { drain(proc.inputStream, out) }
+        val errThread = Thread { drain(proc.errorStream, err) }
         outThread.isDaemon = true; errThread.isDaemon = true
         // GH #453: per-name thread counts.
         outThread.name = com.openminis.app.diagnostics.ThreadNames.of("shizuku-out"); errThread.name = com.openminis.app.diagnostics.ThreadNames.of("shizuku-err")
@@ -286,6 +302,9 @@ class ShizukuBackend(private val appContext: Context) {
 
     companion object {
         private const val TAG = "ShizukuBackend"
+
+        /** Per-stream cap on retained process output (see drain in runProcess). */
+        private const val MAX_PROCESS_OUTPUT_BYTES = 1_048_576
 
         // Known Shizuku-protocol manager packages. Order = UI install-preference.
         // Sui is deliberately ABSENT: it is a root module, not an APK, and

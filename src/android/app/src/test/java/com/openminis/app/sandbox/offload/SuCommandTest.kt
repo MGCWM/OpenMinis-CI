@@ -64,23 +64,26 @@ class SuCommandTest {
     }
 
     @Test
-    fun elevationFailureMatchesMagiskDeny() {
-        assertTrue(SuCommand.looksLikeElevationFailure(1, "Permission denied\n"))
-        assertTrue(SuCommand.looksLikeElevationFailure(1, ""))
-        assertTrue(SuCommand.looksLikeElevationFailure(255, "su: authentication failed"))
-        assertTrue(SuCommand.looksLikeElevationFailure(1, "su: failed to execute"))
+    fun probeRequiresUidZero() {
+        assertTrue(SuCommand.probeSucceeded(0, "uid=0(root) gid=0(root) groups=0(root)\n"))
+        org.junit.Assert.assertFalse(SuCommand.probeSucceeded(1, "Permission denied\n"))
+        org.junit.Assert.assertFalse(SuCommand.probeSucceeded(1, ""))
+        org.junit.Assert.assertFalse(SuCommand.probeSucceeded(124, "android-su: timed out after 60000ms\n"))
+        // A fake su that drops to the shell uid must not count as elevation.
+        org.junit.Assert.assertFalse(SuCommand.probeSucceeded(0, "uid=2000(shell) gid=2000(shell)\n"))
+        // uid=0 must be a whole field, not a substring of another uid.
+        org.junit.Assert.assertFalse(SuCommand.probeSucceeded(0, "uid=10000(u0_a100)\n"))
     }
 
     @Test
-    fun elevationFailureIgnoresCommandErrorsAndTimeouts() {
-        org.junit.Assert.assertFalse(SuCommand.looksLikeElevationFailure(0, "uid=0(root)\n"))
-        org.junit.Assert.assertFalse(SuCommand.looksLikeElevationFailure(124, "android-su: timed out after 60000ms\n"))
-        org.junit.Assert.assertFalse(
-            SuCommand.looksLikeElevationFailure(
-                1,
-                "rm: cannot remove '/data/app/foo': Permission denied\nmore output that means the command ran\n",
-            ),
+    fun runHostCapsRetainedOutput() {
+        val (code, output) = SuCommand.runHost(
+            listOf("sh", "-c", "yes | head -c 1100000"),
+            30_000,
         )
-        org.junit.Assert.assertFalse(SuCommand.looksLikeElevationFailure(2, "ls: cannot access '/nope': No such file or directory\n"))
+        assertEquals(0, code)
+        assertTrue(output.length <= SuCommand.MAX_OUTPUT_BYTES + 128)
+        assertTrue(output.contains("output truncated"))
+        assertTrue(output.contains("1100000 bytes total"))
     }
 }

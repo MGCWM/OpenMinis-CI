@@ -29,7 +29,15 @@ import java.util.concurrent.atomic.AtomicInteger
 object ShellJobRegistry {
     private const val TAG = "ShellJobRegistry"
     const val MAX_RUNNING_PER_OWNER = 4
+    /** Finished jobs retained PER OWNER (was one global pool of 20). */
     const val MAX_RETAINED_FINISHED = 20
+    /**
+     * [audit-2026-12-29] Extra finished jobs an owner may retain while
+     * their result is still unconsumed (the completion card only carries
+     * a preview; "fetch the rest" needs the job alive). Past this hard
+     * bound the oldest unconsumed go too, so retention stays bounded.
+     */
+    const val MAX_RETAINED_UNCONSUMED_EXTRA = 20
     private const val CALLBACK_PREVIEW_CHARS = 3000
 
     /** [fix47] Grace before the completion card goes out; see [deliverCompletion]. */
@@ -70,6 +78,8 @@ object ShellJobRegistry {
     var completionDispatcher: ((sessionId: String, text: String) -> Unit)? = null
 
     private val jobs = ConcurrentHashMap<String, ShellJob>()
+    /** [audit-2026-12-29] Admission lock: cap check + insert are one step. */
+    private val startLock = Any()
     private val seq = AtomicInteger(0)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -84,11 +94,16 @@ object ShellJobRegistry {
         command: String,
         timeoutMs: Long,
     ): ShellJob? {
-        val running = jobs.values.count { it.ownerSessionId == ownerSessionId && it.state == State.RUNNING }
-        if (running >= MAX_RUNNING_PER_OWNER) return null
-        val id = "sj-" + System.currentTimeMillis().toString(36) + "-" + seq.incrementAndGet()
-        val job = ShellJob(id, ownerSessionId, title, command, System.currentTimeMillis())
-        jobs[id] = job
+        // Count and insert under one lock: concurrent starts (parallel
+        // tool calls) each saw "3 running" and all inserted, blowing
+        // past MAX_RUNNING_PER_OWNER.
+        val job = synchronized(startLock) {
+            val running = jobs.values.count { it.ownerSessionId == ownerSessionId && it.state == State.RUNNING }
+            if (running >= MAX_RUNNING_PER_OWNER) return null
+            val id = "sj-" + System.currentTimeMillis().toString(36) + "-" + seq.incrementAndGet()
+            ShellJob(id, ownerSessionId, title, command, System.currentTimeMillis())
+                .also { jobs[it.id] = it }
+        }
         AppLogger.info(TAG, "job ${job.id} started owner=${ownerSessionId.take(8)} title=$title")
         scope.launch {
             try {
@@ -113,7 +128,7 @@ object ShellJobRegistry {
                 job.finishedAtMs = System.currentTimeMillis()
                 // Free the job's private shell pool; nothing may reuse the id.
                 runCatching { ExecutionCoordinator.sessionDidTerminate(job.jobSessionId) }
-                pruneFinished()
+                pruneFinished(job.ownerSessionId)
                 deliverCompletion(job)
             }
         }
@@ -147,10 +162,24 @@ object ShellJobRegistry {
         return if (s < 60) "${s}s" else "${s / 60}m${(s % 60).toString().padStart(2, '0')}s"
     }
 
-    private fun pruneFinished() {
-        val finished = jobs.values.filter { it.state != State.RUNNING }
+    /**
+     * [audit-2026-12-29] Prune only [ownerSessionId]'s finished jobs: the
+     * old global pool let one busy session evict another session's
+     * results before they were fetched. The newest
+     * [MAX_RETAINED_FINISHED] always stay; beyond that, consumed results
+     * go first and unconsumed ones are kept up to
+     * [MAX_RETAINED_UNCONSUMED_EXTRA] more (oldest dropped past that).
+     */
+    private fun pruneFinished(ownerSessionId: String) {
+        val finished = jobs.values
+            .filter { it.ownerSessionId == ownerSessionId && it.state != State.RUNNING }
             .sortedByDescending { it.finishedAtMs ?: 0L }
-        finished.drop(MAX_RETAINED_FINISHED).forEach { jobs.remove(it.id) }
+        if (finished.size <= MAX_RETAINED_FINISHED) return
+        val excess = finished.drop(MAX_RETAINED_FINISHED)
+        val keepUnconsumed = excess.filter { !it.resultConsumed }
+            .take(MAX_RETAINED_UNCONSUMED_EXTRA)
+            .mapTo(HashSet()) { it.id }
+        excess.filter { it.id !in keepUnconsumed }.forEach { jobs.remove(it.id) }
     }
 
     private fun deliverCompletion(job: ShellJob) {

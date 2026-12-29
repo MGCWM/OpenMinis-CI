@@ -340,48 +340,67 @@ class XAIOAuthManager(context: Context, instanceId: String) : OAuthManager(conte
      * can pick up where we left off without re-OAuthing.
      */
     override suspend fun refreshToken(): Boolean = withContext(Dispatchers.IO) {
-        val stored = JSONObject(
-            loadOAuthString("tokens").takeUnless { it.isNullOrEmpty() }
-                ?: return@withContext false,
-        )
-        val refresh = stored.optString("refresh_token", "").ifEmpty { return@withContext false }
-        try {
-            val tokenEndpoint = resolveTokenEndpoint()
-            val params = mapOf(
-                "grant_type" to "refresh_token",
-                "refresh_token" to refresh,
-                "client_id" to clientId,
+        // [audit-32] Snapshot before the per-entry lock (see OAuthManager):
+        // if the bundle rotates while we queue, a concurrent refresh already
+        // spent the old refresh token — spending it again can revoke the
+        // token family.
+        val prior = loadOAuthString("tokens")?.takeUnless { it.isEmpty() }
+            ?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val priorRefresh = prior?.optString("refresh_token", "") ?: ""
+        val priorExpireAt = prior?.optLong("expire_at", 0) ?: 0
+        withRefreshLock {
+            val stored = JSONObject(
+                loadOAuthString("tokens").takeUnless { it.isNullOrEmpty() }
+                    ?: return@withRefreshLock false,
             )
-            val formBody = params.entries.joinToString("&") { "${it.key}=${Uri.encode(it.value)}" }
-            val req = Request.Builder()
-                .url(tokenEndpoint)
-                .post(formBody.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
-                .build()
-            val resp = httpClient.newCall(req).execute()
-            val code = resp.code
-            val body = resp.body?.string() ?: ""
-            resp.close()
-            if (code == 403) {
-                Log.w(TAG, "xAI refresh returned 403 — preserving token (subscription tier issue)")
-                return@withContext false
+            val refresh = stored.optString("refresh_token", "")
+                .ifEmpty { return@withRefreshLock false }
+            val expireAt = stored.optLong("expire_at", 0)
+            if (priorRefresh.isNotEmpty() &&
+                (refresh != priorRefresh ||
+                    (expireAt > priorExpireAt && expireAt > System.currentTimeMillis()))
+            ) {
+                Log.d(TAG, "Refresh skipped — concurrent refresh already rotated the token")
+                return@withRefreshLock true
             }
-            if (code !in 200..299) {
-                Log.e(TAG, "xAI refresh failed: $code")
-                // [T-oauth-keep-credentials] Mark (never delete) on a rejected grant.
-                if (isRefreshRejected(code, body, DEFAULT_FATAL_REFRESH_CODES)) markNeedsReauth(refresh)
-                return@withContext false
+            try {
+                val tokenEndpoint = resolveTokenEndpoint()
+                val params = mapOf(
+                    "grant_type" to "refresh_token",
+                    "refresh_token" to refresh,
+                    "client_id" to clientId,
+                )
+                val formBody = params.entries.joinToString("&") { "${it.key}=${Uri.encode(it.value)}" }
+                val req = Request.Builder()
+                    .url(tokenEndpoint)
+                    .post(formBody.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                    .build()
+                val resp = httpClient.newCall(req).execute()
+                val code = resp.code
+                val body = resp.body?.string() ?: ""
+                resp.close()
+                if (code == 403) {
+                    Log.w(TAG, "xAI refresh returned 403 — preserving token (subscription tier issue)")
+                    return@withRefreshLock false
+                }
+                if (code !in 200..299) {
+                    Log.e(TAG, "xAI refresh failed: $code")
+                    // [T-oauth-keep-credentials] Mark (never delete) on a rejected grant.
+                    if (isRefreshRejected(code, body, DEFAULT_FATAL_REFRESH_CODES)) markNeedsReauth(refresh)
+                    return@withRefreshLock false
+                }
+                val json = JSONObject(body)
+                if (!json.has("refresh_token")) json.put("refresh_token", refresh)
+                val expiresIn = json.optLong("expires_in", 0)
+                if (expiresIn > 0) {
+                    json.put("expire_at", System.currentTimeMillis() + expiresIn * 1000)
+                }
+                saveTokensJson(json)
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "xAI refresh error", e)
+                false
             }
-            val json = JSONObject(body)
-            if (!json.has("refresh_token")) json.put("refresh_token", refresh)
-            val expiresIn = json.optLong("expires_in", 0)
-            if (expiresIn > 0) {
-                json.put("expire_at", System.currentTimeMillis() + expiresIn * 1000)
-            }
-            saveTokensJson(json)
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "xAI refresh error", e)
-            false
         }
     }
 

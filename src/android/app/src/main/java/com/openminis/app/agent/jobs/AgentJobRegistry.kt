@@ -269,6 +269,7 @@ object AgentJobRegistry {
             agentName = agentName, runSessionId = runSessionId, wasResumed = wasResumed,
         )
         _jobs.update { it + (job.id to job) }
+        pruneFinished()
         AppLogger.info(TAG, "REGISTER ${job.logLabel} then=$resolvedThen")
         return job
     }
@@ -729,6 +730,7 @@ object AgentJobRegistry {
         _completions.tryEmit(AgentJobCompletion(jobId, state, dependents))
         // [T-sub-agents-queue] A slot just freed.
         drainQueuedDelegations()
+        pruneFinished()
         return true
     }
 
@@ -854,15 +856,48 @@ object AgentJobRegistry {
         "clearDelegationMute", "isDelegationMuted",
     )
 
-    /** Drop terminal jobs so the map does not grow without bound. */
+    /**
+     * [audit-2026-12-29] Terminal jobs retained for status lookups. The
+     * registry is process-lifetime and [pruneFinished] had no caller, so
+     * every finished job (with its result text) and its missed-steer list
+     * stayed in memory forever.
+     */
+    const val MAX_RETAINED_TERMINAL_JOBS = 100
+
+    /**
+     * Drop terminal jobs past the TTL or beyond [MAX_RETAINED_TERMINAL_JOBS]
+     * newest, so the map does not grow without bound. Active jobs are never
+     * dropped. Called from [register] and [finish] — the two points where
+     * the map grows or a job turns terminal — so no timer is needed.
+     */
     fun pruneFinished(olderThanMs: Long = 3_600_000L) {
         val cutoff = System.currentTimeMillis() - olderThanMs
-        _jobs.update { jobs -> jobs.filterValues { it.isActive || (it.finishedAtMs ?: it.createdAtMs) >= cutoff } }
+        var dropped: List<String> = emptyList()
+        _jobs.update { jobs ->
+            val terminal = jobs.values.filter { !it.isActive }
+            val keep = terminal
+                .filter { (it.finishedAtMs ?: it.createdAtMs) >= cutoff }
+                .sortedByDescending { it.finishedAtMs ?: it.createdAtMs }
+                .take(MAX_RETAINED_TERMINAL_JOBS)
+                .mapTo(HashSet()) { it.id }
+            dropped = terminal.map { it.id }.filter { it !in keep }
+            if (dropped.isEmpty()) jobs else jobs.filterKeys { it !in dropped }
+        }
+        // Side maps keyed by job id go with the job (missedSteers was never
+        // removed at all; the hook maps are normally cleared by finish).
+        for (id in dropped) {
+            missedSteers.remove(id)
+            cancelHooks.remove(id)
+            completionHooks.remove(id)
+            steerHooks.remove(id)
+            missedSteerDrains.remove(id)
+            tabReleases.remove(id)
+        }
     }
 
     /** Test hook. */
     internal fun resetForTest() {
-        _jobs.value = emptyMap(); cancelHooks.clear(); completionHooks.clear()
+        _jobs.value = emptyMap(); cancelHooks.clear(); completionHooks.clear(); missedSteers.clear()
         AppLogger.info(TAG, "[stop-diag] mute CLEAR-ALL (test reset) set=${mutedSnapshot()}")
         followUpDispatcher = null; mutedParents.clear()
     }

@@ -62,6 +62,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -838,67 +841,209 @@ private fun VideoPreview(item: FileItem) {
 // ==================== PDF (native PdfRenderer) ====================
 
 /**
- * T144: in-app PDF viewer via Android's stock [PdfRenderer]. Each page is
- * rendered to a Bitmap once, scaled to the page's natural aspect at the
- * card width, and shown in a LazyColumn so 100-page PDFs don't OOM.
- * Capped at 50 pages — full doc available via Save-As / external open.
+ * T144: in-app PDF viewer via Android's stock [PdfRenderer].
+ *
+ * [audit-30] Pages render ON DEMAND as the LazyColumn composes them —
+ * the old code rendered up to 50 pages at 1600px wide up front and held
+ * every Bitmap (~14.5MB each for A4, ~724MB for 50 pages: a guaranteed
+ * OOM on a long PDF, LazyColumn or not, because the list held all of
+ * them). Now a small LRU cache ([PdfPageStore]) bounds retained pixels,
+ * evicted/disposed bitmaps are recycled, and a single page's pixel
+ * count is capped so a pathological page geometry cannot allocate an
+ * unbounded bitmap either. Capped at 50 pages — full doc available via
+ * Save-As / external open.
  */
+private const val PDF_MAX_PAGES = 50
+private const val PDF_TARGET_WIDTH_PX = 1600
+/** Per-page ceiling: A4 at target width is ~3.6Mpx; 4Mpx (~16MB) caps
+ *  extreme-aspect pages without touching normal ones. */
+private const val PDF_MAX_PAGE_PIXELS = 4_000_000L
+/** Retained-cache ceiling across pages (~4 A4 pages, ~64MB worst case);
+ *  pages currently on screen are pinned and never evicted under it. */
+private const val PDF_CACHE_MAX_PIXELS = 16_000_000L
+
+/**
+ * Owns the [PdfRenderer] for one preview and an LRU of rendered pages.
+ * PdfRenderer allows only one open page at a time and is not
+ * thread-safe, so every operation runs under [lock]; renders happen on
+ * the caller's IO dispatcher. Entries are refcounted by the composables
+ * displaying them — eviction recycles only unpinned bitmaps, so a page
+ * on screen can never be recycled under Compose.
+ */
+private class PdfPageStore(private val file: File) {
+    private class Entry(val bitmap: Bitmap, val pixels: Long, var refs: Int)
+
+    private val lock = Any()
+    private var pfd: ParcelFileDescriptor? = null
+    private var renderer: PdfRenderer? = null
+    private var closed = false
+    // accessOrder = true: iteration order is least-recently-used first.
+    private val cache = LinkedHashMap<Int, Entry>(16, 0.75f, true)
+    private var cachedPixels = 0L
+
+    /** Open the document; returns page count (capped) to per-page
+     *  width/height aspect ratios for placeholder sizing. Throws on a
+     *  corrupt/unreadable PDF, like the old up-front render did. */
+    fun open(): Pair<Int, List<Float>> = synchronized(lock) {
+        renderer?.let { return@synchronized minOf(it.pageCount, PDF_MAX_PAGES) to aspects(it) }
+        val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        try {
+            val r = PdfRenderer(descriptor)
+            pfd = descriptor
+            renderer = r
+            minOf(r.pageCount, PDF_MAX_PAGES) to aspects(r)
+        } catch (e: Exception) {
+            runCatching { descriptor.close() }
+            throw e
+        }
+    }
+
+    private fun aspects(r: PdfRenderer): List<Float> =
+        (0 until minOf(r.pageCount, PDF_MAX_PAGES)).map { i ->
+            r.openPage(i).use { page ->
+                if (page.height > 0) page.width.toFloat() / page.height else 0.707f
+            }
+        }
+
+    /** Render (or reuse) page [index] and pin it for display. Caller
+     *  must pair every successful acquire with [release]. Null if the
+     *  store is already closed or the page fails to render. */
+    fun acquire(index: Int): Bitmap? = synchronized(lock) {
+        if (closed) return null
+        cache[index]?.let { it.refs++; return it.bitmap }
+        val r = renderer ?: return null
+        val bmp = try {
+            r.openPage(index).use { page ->
+                // Fit target width AND the per-page pixel ceiling.
+                val byWidth = PDF_TARGET_WIDTH_PX.toFloat() / page.width
+                val byPixels = kotlin.math.sqrt(
+                    PDF_MAX_PAGE_PIXELS.toDouble() / (page.width.toDouble() * page.height),
+                ).toFloat()
+                val scale = minOf(byWidth, byPixels)
+                val targetW = maxOf(1, (page.width * scale).toInt())
+                val targetH = maxOf(1, (page.height * scale).toInt())
+                Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888).also { b ->
+                    b.eraseColor(android.graphics.Color.WHITE)
+                    page.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                }
+            }
+        } catch (e: Exception) {
+            AppLogger.warning("FilePreview", "PdfRenderer page $index failed: ${e.message}")
+            return null
+        }
+        val pixels = bmp.width.toLong() * bmp.height
+        cache[index] = Entry(bmp, pixels, refs = 1)
+        cachedPixels += pixels
+        evictLocked()
+        bmp
+    }
+
+    fun release(index: Int) = synchronized(lock) {
+        cache[index]?.let { if (it.refs > 0) it.refs-- }
+        evictLocked()
+    }
+
+    /** Recycle least-recently-used unpinned pages until the cache is
+     *  within budget. Pinned (on-screen) pages are skipped, so the
+     *  cache may sit over budget while many pages are visible. */
+    private fun evictLocked() {
+        if (cachedPixels <= PDF_CACHE_MAX_PIXELS) return
+        val it = cache.entries.iterator()
+        while (it.hasNext() && cachedPixels > PDF_CACHE_MAX_PIXELS) {
+            val entry = it.next().value
+            if (entry.refs > 0) continue
+            it.remove()
+            cachedPixels -= entry.pixels
+            entry.bitmap.recycle()
+        }
+    }
+
+    fun close() = synchronized(lock) {
+        if (closed) return
+        closed = true
+        cache.values.forEach { it.bitmap.recycle() }
+        cache.clear()
+        cachedPixels = 0
+        runCatching { renderer?.close() }
+        runCatching { pfd?.close() }
+        renderer = null
+        pfd = null
+    }
+}
+
 @Composable
 private fun PdfPreview(item: FileItem) {
-    var pages by remember(item.file) { mutableStateOf<List<Bitmap>?>(null) }
+    val store = remember(item.file) { PdfPageStore(item.file) }
+    var pageCount by remember(item.file) { mutableStateOf<Int?>(null) }
+    var aspects by remember(item.file) { mutableStateOf<List<Float>>(emptyList()) }
     var error by remember(item.file) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(item.file) {
-        withContext(Dispatchers.IO) {
-            try {
-                ParcelFileDescriptor.open(item.file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    PdfRenderer(pfd).use { renderer ->
-                        val out = ArrayList<Bitmap>(renderer.pageCount)
-                        val limit = minOf(renderer.pageCount, 50)
-                        for (i in 0 until limit) {
-                            renderer.openPage(i).use { page ->
-                                val targetW = 1600
-                                val targetH = (targetW.toFloat() * page.height / page.width).toInt()
-                                val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                                bmp.eraseColor(android.graphics.Color.WHITE)
-                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                out.add(bmp)
-                            }
-                        }
-                        pages = out
-                    }
-                }
-            } catch (e: Exception) {
-                AppLogger.warning("FilePreview", "PdfRenderer failed for ${item.name}: ${e.message}")
-                error = e.message ?: "Failed to render PDF"
-            }
+    DisposableEffect(store) { onDispose { store.close() } }
+
+    LaunchedEffect(store) {
+        try {
+            val (count, pageAspects) = withContext(Dispatchers.IO) { store.open() }
+            pageCount = count
+            aspects = pageAspects
+        } catch (e: Exception) {
+            AppLogger.warning("FilePreview", "PdfRenderer failed for ${item.name}: ${e.message}")
+            error = e.message ?: "Failed to render PDF"
         }
     }
 
     when {
         error != null -> PdfOpenExternalFallback(item, error!!)
-        pages == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        pageCount == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(stringResource(R.string.filepreview_loading_pdf), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        pages!!.isEmpty() -> PdfOpenExternalFallback(item, stringResource(R.string.filepreview_pdf_empty))
-        else -> {
-            val rendered = pages!!
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(8.dp),
-                // [FEAT-261111-08] A floating PDF reopens on the same page.
-                state = com.openminis.app.ui.floating.rememberDocLazyListState(),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                items(rendered.size) { idx ->
-                    Image(
-                        bitmap = rendered[idx].asImageBitmap(),
-                        contentDescription = stringResource(R.string.filepreview_page_n, idx + 1),
-                        modifier = Modifier.fillMaxWidth(),
-                        contentScale = ContentScale.FillWidth,
-                    )
-                }
+        pageCount == 0 -> PdfOpenExternalFallback(item, stringResource(R.string.filepreview_pdf_empty))
+        else -> LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(8.dp),
+            // [FEAT-261111-08] A floating PDF reopens on the same page.
+            state = com.openminis.app.ui.floating.rememberDocLazyListState(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(pageCount!!, key = { it }) { idx ->
+                PdfPageImage(store, idx, aspects.getOrElse(idx) { 0.707f })
             }
         }
+    }
+}
+
+@Composable
+private fun PdfPageImage(store: PdfPageStore, index: Int, aspect: Float) {
+    // Rendered when this item composes (visible / prefetched), released
+    // when it leaves composition. The AtomicBoolean pairs acquire with
+    // exactly one release even if disposal races the IO render.
+    val bitmap by produceState<Bitmap?>(null, store, index) {
+        val acquired = java.util.concurrent.atomic.AtomicBoolean(false)
+        try {
+            value = withContext(Dispatchers.IO) {
+                store.acquire(index).also { acquired.set(it != null) }
+            }
+            awaitDispose { if (acquired.getAndSet(false)) store.release(index) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (acquired.getAndSet(false)) store.release(index)
+            throw e
+        }
+    }
+    val bmp = bitmap
+    if (bmp != null && !bmp.isRecycled) {
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = stringResource(R.string.filepreview_page_n, index + 1),
+            modifier = Modifier.fillMaxWidth(),
+            contentScale = ContentScale.FillWidth,
+        )
+    } else {
+        // Placeholder at the page's real aspect so scroll position and
+        // list height stay stable while the page renders.
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(aspect.coerceIn(0.1f, 10f))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+        )
     }
 }
 

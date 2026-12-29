@@ -453,8 +453,29 @@ func (h *Hub) dialUDPRoute(id, tag, dst, host string) (net.Conn, Decision, int64
 	return conn, d, ms, nil
 }
 
-// readFlow relays what a destination sends back to the client.
+// dropFlow removes f from the table and closes its socket, so the next
+// datagram to its destination dials a fresh flow. Identity-checked under
+// the association lock: if the sweeper, close or a replacement flow got
+// there first, this is a no-op (no double counter decrement, and a newer
+// flow for the same destination is never evicted by the old one's exit).
+func (a *udpAssoc) dropFlow(f *udpFlow) {
+	a.mu.Lock()
+	removed := a.flows[f.dst] == f
+	if removed {
+		delete(a.flows, f.dst)
+	}
+	a.mu.Unlock()
+	if removed {
+		a.h.udp.flows.Add(-1)
+	}
+	f.conn.Close()
+}
+
+// readFlow relays what a destination sends back to the client. Any exit
+// (read error, relay write error) drops the flow: leaving it in the table
+// would black-hole replies forever, since forward keeps reusing it.
 func (a *udpAssoc) readFlow(f *udpFlow) {
+	defer a.dropFlow(f)
 	buf := make([]byte, len(f.header)+udpMaxDatagram)
 	copy(buf, f.header)
 	for {

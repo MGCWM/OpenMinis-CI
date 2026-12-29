@@ -7,6 +7,8 @@ import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -42,6 +44,17 @@ abstract class OAuthManager(
             "invalid_grant", "invalid_token", "invalid_request",
             "unauthorized_client", "refresh_token_reused",
         )
+
+        /**
+         * [audit-32] Per-entry refresh locks, shared across manager
+         * instances (a fresh manager is built per call site, so an instance
+         * field would lock nothing). Keyed by instanceId: two concurrent
+         * refreshes of one entry must never both spend the same rotating
+         * refresh token — reuse detection revokes the whole token family.
+         * Claude/Gemini/Kimi/Copilot keep their own equivalent maps in
+         * their classified refresh paths.
+         */
+        private val refreshMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
 
         /** Shared OkHttp client for all OAuth HTTP requests (respects system proxy). */
         internal val baseHttpClient = OkHttpClient.Builder()
@@ -316,43 +329,64 @@ abstract class OAuthManager(
         return params
     }
 
+    /** Serialize refreshes of this entry across all manager instances. */
+    protected suspend fun <T> withRefreshLock(block: suspend () -> T): T =
+        refreshMutexes.getOrPut(instanceId) { Mutex() }.withLock { block() }
+
     open suspend fun refreshToken(): Boolean = withContext(Dispatchers.IO) {
-        val stored = loadStoredTokens() ?: return@withContext false
-        val refreshToken = stored.optString("refresh_token", "").ifEmpty { return@withContext false }
-
-        try {
-            val params = mutableMapOf(
-                "grant_type" to "refresh_token",
-                "refresh_token" to refreshToken,
-                "client_id" to clientId,
-            )
-            clientSecret?.let { params["client_secret"] = it }
-
-            val formBody = params.entries.joinToString("&") { "${it.key}=${Uri.encode(it.value)}" }
-            val request = Request.Builder()
-                .url(tokenURL)
-                .post(formBody.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
-                .build()
-            val response = httpClient.newCall(request).execute()
-            val responseCode = response.code
-            val responseBody = response.body?.string() ?: ""
-            response.close()
-
-            if (responseCode !in 200..299) {
-                Log.e(TAG, "Token refresh failed: $responseCode")
-                if (isRefreshRejected(responseCode, responseBody, DEFAULT_FATAL_REFRESH_CODES)) {
-                    markNeedsReauth(refreshToken)
-                }
-                return@withContext false
+        // Snapshot BEFORE the lock: if the stored bundle changes while we
+        // queue, another coroutine already refreshed and we must not spend
+        // the (possibly rotated) refresh token a second time.
+        val prior = loadStoredTokens()
+        val priorRefresh = prior?.optString("refresh_token", "") ?: ""
+        val priorExpireAt = prior?.optLong("expire_at", 0) ?: 0
+        withRefreshLock {
+            val stored = loadStoredTokens() ?: return@withRefreshLock false
+            val refreshToken = stored.optString("refresh_token", "")
+                .ifEmpty { return@withRefreshLock false }
+            val expireAt = stored.optLong("expire_at", 0)
+            if (priorRefresh.isNotEmpty() &&
+                (refreshToken != priorRefresh ||
+                    (expireAt > priorExpireAt && expireAt > System.currentTimeMillis()))
+            ) {
+                Log.d(TAG, "Refresh skipped — concurrent refresh already rotated the token")
+                return@withRefreshLock true
             }
 
-            val json = refreshedTokens(stored, JSONObject(responseBody), refreshToken)
-            saveTokens(json)
-            onTokensRefreshed(json)
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "Token refresh error", e)
-            false
+            try {
+                val params = mutableMapOf(
+                    "grant_type" to "refresh_token",
+                    "refresh_token" to refreshToken,
+                    "client_id" to clientId,
+                )
+                clientSecret?.let { params["client_secret"] = it }
+
+                val formBody = params.entries.joinToString("&") { "${it.key}=${Uri.encode(it.value)}" }
+                val request = Request.Builder()
+                    .url(tokenURL)
+                    .post(formBody.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                    .build()
+                val response = httpClient.newCall(request).execute()
+                val responseCode = response.code
+                val responseBody = response.body?.string() ?: ""
+                response.close()
+
+                if (responseCode !in 200..299) {
+                    Log.e(TAG, "Token refresh failed: $responseCode")
+                    if (isRefreshRejected(responseCode, responseBody, DEFAULT_FATAL_REFRESH_CODES)) {
+                        markNeedsReauth(refreshToken)
+                    }
+                    return@withRefreshLock false
+                }
+
+                val json = refreshedTokens(stored, JSONObject(responseBody), refreshToken)
+                saveTokens(json)
+                onTokensRefreshed(json)
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Token refresh error", e)
+                false
+            }
         }
     }
 

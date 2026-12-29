@@ -114,6 +114,11 @@ class MainActivity : ComponentActivity() {
      */
     private lateinit var permissionLauncher: ActivityResultLauncher<Array<String>>
 
+    /** [audit-2026-12-29] The request this bridge launched the dialog for,
+     *  so its answer can be matched by identity (a stale callback must not
+     *  resume the next queued request). */
+    private var launchedAndroidPermissionRequest: OffloadPermissionManager.AndroidPermissionRequest? = null
+
     /**
      * Used by the "go to settings" gate to open e.g. the app-details or
      * Notification Access settings page. We don't rely on the result —
@@ -340,7 +345,14 @@ class MainActivity : ComponentActivity() {
             ActivityResultContracts.RequestMultiplePermissions()
         ) { results ->
             val allGranted = results.isNotEmpty() && results.values.all { it }
-            OffloadPermissionManager.respondToAndroidPermission(allGranted)
+            launchedAndroidPermissionRequest?.let { req ->
+                OffloadPermissionManager.respondToAndroidPermission(
+                    req,
+                    if (allGranted) OffloadPermissionManager.AndroidPermissionResult.GRANTED
+                    else OffloadPermissionManager.AndroidPermissionResult.DENIED,
+                )
+            }
+            launchedAndroidPermissionRequest = null
         }
         settingsLauncher = registerForActivityResult(
             ActivityResultContracts.StartActivityForResult()
@@ -354,6 +366,9 @@ class MainActivity : ComponentActivity() {
             OffloadPermissionManager.pendingAndroidPermission
                 .filterNotNull()
                 .collect { req ->
+                    // [audit-2026-12-29] ChatScreen watches the same flow;
+                    // only the bridge that claims the request drives it.
+                    if (!OffloadPermissionManager.claimAndroidPermission(req)) return@collect
                     val permanentlyDenied = req.permissions.any { permission ->
                         ContextCompat.checkSelfPermission(this@MainActivity, permission) !=
                             android.content.pm.PackageManager.PERMISSION_GRANTED &&
@@ -364,12 +379,14 @@ class MainActivity : ComponentActivity() {
                     }
                     if (permanentlyDenied) {
                         OffloadPermissionManager.respondToAndroidPermission(
+                            req,
                             OffloadPermissionManager.AndroidPermissionResult.DENIED
                         )
                     } else {
                         for (p in req.permissions) {
                             OffloadPermissionManager.markPermissionAsked(this@MainActivity, p)
                         }
+                        launchedAndroidPermissionRequest = req
                         permissionLauncher.launch(req.permissions.toTypedArray())
                     }
                 }

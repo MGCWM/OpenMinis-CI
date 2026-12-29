@@ -14,10 +14,13 @@ import java.util.concurrent.TimeUnit
  * Host Magisk / KernelSU `su` passthrough, with Shizuku as fallback.
  *
  * Guest `su` / `android-su` is intercepted by native_offload and executed
- * as the **host** superuser binary (`su -c …`) first. If that binary is
- * missing or Magisk/KernelSU refuses elevation, the same command is retried
- * via Shizuku (`sh -c`) when the binder is ready. Shizuku's own agent
- * permission is not required — `su_cli` is the gate; Shizuku is only the
+ * as the **host** superuser binary (`su -c …`) first. Elevation is probed
+ * with a throwaway `su -c /system/bin/id` BEFORE the payload runs: only a
+ * failed probe (payload provably never executed) falls back to Shizuku
+ * (`sh -c`). Once the probe shows uid=0 the payload runs exactly once and
+ * its result is returned as-is — inferring "elevation refused" from the
+ * payload's own exit code/output could re-run a command that already ran.
+ * Shizuku's own agent permission is not required — `su_cli` is the gate; Shizuku is only the
  * elevation transport. `status` / help / version skip the permission gate.
  */
 class SuOffloadHandler : NativeOffloadHandler {
@@ -85,16 +88,30 @@ class SuOffloadHandler : NativeOffloadHandler {
     private fun exec(command: String, timeoutMs: Long): NativeOffloadResult {
         val su = SuCommand.findSuBinary()
         if (su != null) {
-            try {
-                val (code, output) = SuCommand.runHost(listOf(su, "-c", command), timeoutMs)
-                if (!SuCommand.looksLikeElevationFailure(code, output)) {
-                    return NativeOffloadResult(code, output)
-                }
-                AppLogger.info(TAG, "host su refused elevation (code=$code); trying Shizuku")
-                return execViaShizuku(command, timeoutMs, "host su refused elevation")
+            // [audit-33] Probe first: the payload has not run yet, so a
+            // failed probe is the one case where the Shizuku fallback is
+            // provably not a second execution.
+            val probe = try {
+                SuCommand.runHost(listOf(su, "-c", "/system/bin/id"), timeoutMs)
             } catch (t: Throwable) {
-                AppLogger.warning(TAG, "su -c failed: ${t.message}")
+                AppLogger.warning(TAG, "su probe failed to start: ${t.message}")
                 return execViaShizuku(command, timeoutMs, t.message ?: "host su failed")
+            }
+            if (!SuCommand.probeSucceeded(probe.first, probe.second)) {
+                AppLogger.info(TAG, "host su probe did not reach uid=0 (code=${probe.first}); trying Shizuku")
+                return execViaShizuku(command, timeoutMs, "host su refused elevation")
+            }
+            return try {
+                val (code, output) = SuCommand.runHost(listOf(su, "-c", command), timeoutMs)
+                NativeOffloadResult(code, output)
+            } catch (t: Throwable) {
+                // The payload may already have run; never retry it elsewhere.
+                AppLogger.warning(TAG, "su -c failed after successful probe: ${t.message}")
+                NativeOffloadResult(
+                    1,
+                    "android-su: host su command failed (${t.message}); not retried via Shizuku " +
+                        "because it may already have executed.\n",
+                )
             }
         }
         return execViaShizuku(command, timeoutMs, "host su binary not found")
@@ -224,14 +241,28 @@ internal object SuCommand {
         }
     }
 
+    /** Cap on captured host-su output; excess is drained and discarded. */
+    const val MAX_OUTPUT_BYTES = 1_048_576
+
     fun runHost(argv: List<String>, timeoutMs: Long): Pair<Int, String> {
         val pb = ProcessBuilder(argv)
         pb.redirectErrorStream(true)
         val proc = pb.start()
         val buf = ByteArrayOutputStream()
+        var totalBytes = 0L
         val reader = Thread {
             try {
-                proc.inputStream.copyTo(buf)
+                // [audit-33] Drain fully (a full pipe would block the child)
+                // but retain only the first MAX_OUTPUT_BYTES — an unbounded
+                // buffer let `su -c 'yes'` OOM the app.
+                val chunk = ByteArray(8192)
+                while (true) {
+                    val n = proc.inputStream.read(chunk)
+                    if (n < 0) break
+                    totalBytes += n
+                    val room = MAX_OUTPUT_BYTES - buf.size()
+                    if (room > 0) buf.write(chunk, 0, minOf(n, room))
+                }
             } catch (_: Throwable) {
             }
         }
@@ -244,36 +275,19 @@ internal object SuCommand {
             return 124 to "android-su: timed out after ${timeoutMs}ms\n"
         }
         reader.join(1_000)
-        val text = buf.toString(Charsets.UTF_8.name())
+        var text = buf.toString(Charsets.UTF_8.name())
+        if (totalBytes > MAX_OUTPUT_BYTES) {
+            if (!text.endsWith("\n")) text += "\n"
+            text += "[android-su: output truncated at $MAX_OUTPUT_BYTES bytes; $totalBytes bytes total]\n"
+        }
         return proc.exitValue() to text
     }
 
     /**
-     * True when the host `su` wrapper itself refused elevation — not when the
-     * inner command ran as root and then failed. Timeouts are not elevation
-     * failures (the command was already running).
+     * True only when the throwaway probe command ran as root. Anything
+     * else (denied prompt, fake su dropping to shell uid, timeout) means
+     * the payload has not executed and the Shizuku fallback is safe.
      */
-    fun looksLikeElevationFailure(exitCode: Int, output: String): Boolean {
-        if (exitCode == 0 || exitCode == 124) return false
-        val t = output.trim()
-        // Wrapper denials are short. A real command that ran as root can also
-        // print "Permission denied"; don't retry those via Shizuku (would
-        // execute the payload twice).
-        if (t.length > 200) return false
-        if (t.lineSequence().count { it.isNotBlank() } > 2) return false
-        if (exitCode == 255) return true
-        if (exitCode == 1 && t.isEmpty()) return true
-        val low = t.lowercase()
-        if (low == "permission denied" || low == "access denied") return true
-        val deny = listOf(
-            "not allowed to su",
-            "can't get permission",
-            "cannot get permission",
-            "authentication failed",
-            "no su program",
-            "not rooted",
-        )
-        if (deny.any { low.contains(it) }) return true
-        return low.startsWith("su:")
-    }
+    fun probeSucceeded(exitCode: Int, output: String): Boolean =
+        exitCode == 0 && Regex("""(^|\s)uid=0(\(|\s|$)""").containsMatchIn(output)
 }
